@@ -29,6 +29,42 @@ COMMAND MENU / SENSOR DISPLAY
   SENSOR_READ  (alias: sensor read)
     Takes and prints one fresh reading without enabling periodic output.
 
+  PH_MOCK ON / PH_MOCK OFF / PH_MOCK STATUS
+    Serial Monitor only; there is no app/cloud command to toggle this mode.
+    ON saves the state in NVS and substitutes simulated pH for the physical
+    pH result. It is time-independent: it starts at a random point in its
+    configured range, then takes small bounded random-walk steps every 15-45 s.
+    It does not follow a Manila-time curve or repeat a daily schedule. Values
+    stay inside the saved range and do not jump directly from one bound to the
+    other. The default range is 6.00-7.00. The mock value enters the normal
+    5-second LCD/serial average. While ON, the normal Firebase `ph_level` field
+    and 10-minute history receive the simulated value without a mock marker, so
+    the app treats it as an ordinary reading. If ON before reset, it starts ON
+    again with a new random starting point. OFF restores the physical sensor.
+    pH calibration and CALMODE are blocked while mock is ON; mock readings can
+    trigger the usual pH alert thresholds.
+
+  PH_MOCK RANGE <min> <max>
+    Sets and saves the mock pH bounds in NVS (0.00 <= min < max <= 14.00).
+    Example: PH_MOCK RANGE 6.0 8.0. The active value is clamped if needed.
+    PH_MOCK RANGE with no values prints the current bounds.
+
+  TURB_MOCK ON / TURB_MOCK OFF / TURB_MOCK STATUS
+    Serial Monitor only. ON saves the mode in NVS and substitutes simulated
+    turbidity for the physical sensor result. It uses the same time-independent
+    random-walk behavior: a random starting value, then small bounded changes
+    every 15-45 s, with no daily schedule. Default bounds are 0-25 NTU. While
+    ON, the normal LCD/serial readings, Firebase `turbidity` field, and 10-minute
+    history use the mock value without a mock marker. If ON before reset, it
+    resumes ON with a new random starting value. OFF restores physical readings.
+    Turbidity calibration commands are blocked while TURB_MOCK is ON.
+
+  TURB_MOCK RANGE <min> <max>
+    Saves turbidity mock bounds in NVS (0 <= min < max <= 1000 NTU).
+    Example: TURB_MOCK RANGE 0 40. Each step is limited to at most 5% of the
+    configured span and 10 NTU, avoiding abrupt jumps. TURB_MOCK RANGE with no
+    values prints the current bounds.
+
   CAL_HELP  (alias: cal help)
     Shows calibration commands in the Serial Monitor.
 
@@ -312,7 +348,7 @@ SENSOR CALIBRATION
     mg/L, current temperature, and whether the live voltage window is stable.
 
   dooffset [on|off|value]
-    Works in normal mode and CALMODE. `dooffset <value>`
+    Works in normal mode, CALMODE, and while PH_MOCK is ON. `dooffset <value>`
     saves and activates a signed output correction in mg/L from -15.00 to
     +15.00; positive values raise the computed DO reading and negative values
     lower it. `dooffset` shows the current setting, while `dooffset on|off`

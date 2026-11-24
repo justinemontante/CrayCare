@@ -61,6 +61,7 @@
 #include <vector>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
+#include "esp_system.h"  // esp_random() for the serial-only pH mock stream
 #include "esp_task_wdt.h"  // task watchdog: reboot (with trail) on silent hang
 #include "addons/TokenHelper.h"
 #include "addons/RTDBHelper.h"
@@ -271,8 +272,11 @@ unsigned long lastInflightRecoveryMs = 0;
 #define BUFFER_PATH "/buf/history.jsonl"
 #define INFLIGHT_DIR "/buf/inflight"
 bool littlefsMounted = false;
+bool littlefsWritable = false;
 bool feederLogsReady = true;
 static bool inflightRecoveryPending = false;
+static unsigned long lastSdRetryMs = 0;
+static constexpr unsigned long SD_RETRY_INTERVAL_MS = 5UL * 60UL * 1000UL;
 
 size_t countBufferedEntries();  // forward decl (used by initOfflineBuffer)
 
@@ -283,6 +287,7 @@ size_t countBufferedEntries();  // forward decl (used by initOfflineBuffer)
 #define SD_SPI_MOSI_PIN 23
 #define SD_SPI_CS_PIN 15  // GPIO15 (MTDO) needs HIGH at boot — CS idles HIGH via pull-up, so safe.
 void initSDCard();
+void serviceSdRemount();
 void migrateLittleFSToSD();
 void migrateFeederLogsToSD();
 
@@ -291,7 +296,32 @@ bool sdMounted = false;
 #define SD_BUFFER_TMP "/craycare/history.tmp"
 static bool recoverBufferCompaction(fs::FS& fs, const char* path, const char* tempPath);
 
-// Active write backend: SD card when present, otherwise LittleFS.
+static bool ensureDirectory(fs::FS& fs, const char* path) {
+  return fs.exists(path) || fs.mkdir(path);
+}
+
+static bool probeWritable(fs::FS& fs, const char* dir) {
+  if (!ensureDirectory(fs, dir)) return false;
+  const String probePath = String(dir) + "/.probe";
+  File probe = fs.open(probePath, "w");
+  if (!probe) return false;
+  const bool ok = probe.print("ok") == 2;
+  probe.close();
+  fs.remove(probePath);
+  return ok;
+}
+
+static void markSdUnavailable(const char* reason) {
+  if (!sdMounted) return;
+  sdMounted = false;
+  feederLogsReady = false;
+  lastSdRetryMs = millis();
+  SD.end();
+  Serial.printf("[STORAGE] SD unavailable (%s); using LittleFS%s\n",
+                reason, littlefsWritable ? "" : " — no writable fallback");
+}
+
+// Active write backend: healthy SD card when present, otherwise LittleFS.
 static inline fs::FS& bufFS() { return sdMounted ? (fs::FS&)SD : (fs::FS&)LittleFS; }
 static inline const char* bufPath() { return sdMounted ? SD_BUFFER_PATH : BUFFER_PATH; }
 static inline const char* bufTmpPath() { return sdMounted ? SD_BUFFER_TMP : "/buf/history.tmp"; }
@@ -305,59 +335,78 @@ static inline bool removeFeederLogIfPresent(fs::FS& fileSystem,
   return !fileSystem.exists(path) || fileSystem.remove(path);
 }
 static bool ensureFeederLogDirectory() {
-  fs::FS& fs = feederLogFS();
-  const String root = feederLogRoot();
-  if (sdMounted && !fs.exists("/craycare") && !fs.mkdir("/craycare")) return false;
-  if (!fs.exists(root) && !fs.mkdir(root)) return false;
-  return fs.exists(root);
+  if (sdMounted) {
+    if (ensureDirectory(SD, "/craycare") && ensureDirectory(SD, "/craycare/feedlogs")) {
+      feederLogsReady = true;
+      return true;
+    }
+    markSdUnavailable("feeder log directory");
+  }
+  if (littlefsMounted && littlefsWritable && ensureDirectory(LittleFS, "/feedlogs")) {
+    feederLogsReady = true;
+    return true;
+  }
+  feederLogsReady = false;
+  return false;
 }
 
 void initOfflineBuffer() {
-  // Never auto-format here: a failed mount may mean a damaged but recoverable
-  // offline history queue. Keep the data partition intact and use SD if ready.
   if (!LittleFS.begin(false)) {
-    Serial.println("[BUF] LittleFS mount FAILED — preserving partition; LittleFS buffering disabled");
-    littlefsMounted = false;
-  } else {
-    littlefsMounted = true;
-    if (!LittleFS.exists("/buf") && !LittleFS.mkdir("/buf")) {
-      Serial.println("[BUF] Could not create /buf on LittleFS");
+    Serial.println("[BUF] LittleFS mount failed — formatting uninitialized data partition...");
+    if (LittleFS.begin(true)) {
+      Serial.println("[BUF] LittleFS formatted and mounted successfully");
+      littlefsMounted = true;
+    } else {
+      Serial.println("[BUF] LittleFS format/mount failed; LittleFS buffering disabled");
       littlefsMounted = false;
     }
-    // Create the append target up front. Some ESP32 VFS/LittleFS builds fail
-    // FILE_APPEND on a missing file and emit "no permits for creation".
-    if (littlefsMounted && !LittleFS.exists(BUFFER_PATH)) {
+  } else {
+    littlefsMounted = true;
+  }
+
+  if (littlefsMounted) {
+    const bool dirsReady = ensureDirectory(LittleFS, "/buf") &&
+        ensureDirectory(LittleFS, INFLIGHT_DIR) &&
+        ensureDirectory(LittleFS, "/feedlogs");
+    littlefsWritable = dirsReady && probeWritable(LittleFS, "/buf");
+    if (!littlefsWritable) {
+      Serial.println("[BUF] LittleFS is mounted but not writable; history/feed queues will use RAM only");
+    }
+    if (littlefsWritable && !LittleFS.exists(BUFFER_PATH)) {
       File emptyBuffer = LittleFS.open(BUFFER_PATH, "w");
       if (emptyBuffer) {
         emptyBuffer.close();
       } else {
         Serial.println("[BUF] Could not initialize LittleFS history buffer");
-        littlefsMounted = false;
+        littlefsWritable = false;
       }
     }
-    if (littlefsMounted && !LittleFS.exists(INFLIGHT_DIR)) {
-      if (!LittleFS.mkdir(INFLIGHT_DIR)) {
-        Serial.println("[HISTORY] Could not create LittleFS in-flight directory");
-      }
-    }
-    if (littlefsMounted && LittleFS.exists(INFLIGHT_DIR)) {
+    if (LittleFS.exists(INFLIGHT_DIR)) {
       inflightRecoveryPending = true;
     }
+    Serial.printf("[BUF] LittleFS total=%u used=%u writable=%s\n",
+                  (unsigned)LittleFS.totalBytes(), (unsigned)LittleFS.usedBytes(),
+                  littlefsWritable ? "yes" : "no");
   }
+
   initSDCard();  // optional — LittleFS remains the fallback when no card is present
   if (sdMounted) recoverBufferCompaction(SD, SD_BUFFER_PATH, SD_BUFFER_TMP);
-  if (littlefsMounted) recoverBufferCompaction(LittleFS, BUFFER_PATH, "/buf/history.tmp");
+  if (littlefsMounted && littlefsWritable) {
+    recoverBufferCompaction(LittleFS, BUFFER_PATH, "/buf/history.tmp");
+  }
   Serial.printf("[BUF] backend=%s buffered=%u\n",
-                sdMounted ? "SD" : "LittleFS", (unsigned)countBufferedEntries());
+                sdMounted ? "SD" : (littlefsWritable ? "LittleFS" : "none"),
+                (unsigned)countBufferedEntries());
 }
 
 // Mount the SD card (VSPI) and migrate any LittleFS backlog onto it so the
 // flush order stays oldest-first across the backend switch.
 void initSDCard() {
   sdMounted = false;
+  lastSdRetryMs = millis();
   SPI.begin(SD_SPI_SCK_PIN, SD_SPI_MISO_PIN, SD_SPI_MOSI_PIN, SD_SPI_CS_PIN);
   if (!SD.begin(SD_SPI_CS_PIN)) {
-    Serial.println("[BUF] No SD card — using LittleFS buffer");
+    Serial.println("[BUF] No SD card detected — using LittleFS buffer");
     return;
   }
   if (SD.cardType() == CARD_NONE) {
@@ -365,17 +414,28 @@ void initSDCard() {
     SD.end();
     return;
   }
-  SD.mkdir("/craycare");
-  sdMounted = true;
-  if (!ensureFeederLogDirectory()) {
-    feederLogsReady = false;
-    Serial.println("[FEEDER LOG] Could not create /craycare/feedlogs on SD; local log retry paused");
-  } else {
-    feederLogsReady = true;
+  // Validate that the SD card is actually writable and formatted as FAT32.
+  if (!probeWritable(SD, "/craycare") || !ensureDirectory(SD, "/craycare/feedlogs")) {
+    Serial.println("[BUF] SD write/feedlog test failed — using LittleFS");
+    SD.end();
+    return;
   }
+
+  sdMounted = true;
+  feederLogsReady = true;
   Serial.println("[BUF] SD card mounted — migrating LittleFS backlog and feeder intents");
   migrateFeederLogsToSD();
   migrateLittleFSToSD();
+}
+
+// A failed SD card is not retried every loop. Keep the fallback active and
+// probe again at a bounded interval so reinsertion can recover automatically.
+void serviceSdRemount() {
+  if (sdMounted) return;
+  if (millis() - lastSdRetryMs < SD_RETRY_INTERVAL_MS) return;
+  lastSdRetryMs = millis();
+  Serial.println("[STORAGE] Retrying SD mount...");
+  initSDCard();
 }
 
 // Migrate legacy offline feeder journals and pending intents to SD when
@@ -561,15 +621,18 @@ static String buildQueuedHistoryLine(const String& jsonLine, long long capturedA
 bool bufferAppend(const String& jsonLine, long long capturedAtMs = 0) {
   if (jsonLine.length() < 10) return false;
   if (capturedAtMs > 0 && bufferContainsCapture(capturedAtMs)) return true;
+  if (!sdMounted && !littlefsWritable) return false;
   fs::FS& fs = bufFS();
-  if (!sdMounted && !littlefsMounted) return false;
   if (!sdMounted && !LittleFS.exists(BUFFER_PATH)) {
     File emptyBuffer = LittleFS.open(BUFFER_PATH, "w");
     if (!emptyBuffer) return false;
     emptyBuffer.close();
   }
   File f = fs.open(bufPath(), FILE_APPEND);
-  if (!f) return false;
+  if (!f) {
+    if (sdMounted) markSdUnavailable("history buffer append");
+    return false;
+  }
   const String queuedLine = buildQueuedHistoryLine(jsonLine, capturedAtMs);
   const size_t previousSize = f.size();
   const size_t written = f.println(queuedLine);
@@ -577,6 +640,7 @@ bool bufferAppend(const String& jsonLine, long long capturedAtMs = 0) {
   const bool writeOk = written >= queuedLine.length() + 1 &&
       f.size() >= previousSize + queuedLine.length() + 1;
   f.close();
+  if (!writeOk && sdMounted) markSdUnavailable("history buffer write");
   return writeOk;
 }
 
@@ -656,7 +720,7 @@ bool bufferDropFirst(size_t entriesToDrop, bool fromSd) {
     if (!sdMounted) return false;
     return dropFirstIn(SD, SD_BUFFER_PATH, SD_BUFFER_TMP, entriesToDrop);
   }
-  if (!littlefsMounted) return false;
+  if (!littlefsMounted || !littlefsWritable) return false;
   return dropFirstIn(LittleFS, BUFFER_PATH, "/buf/history.tmp", entriesToDrop);
 }
 
@@ -863,6 +927,14 @@ static bool uploadBufferedEntry(const String& queuedLine) {
   if (fbdo.httpCode() == 409 && firestoreGetDoc(documentPath.c_str())) {
     Serial.printf("[BUF] Already saved -> %s\n", documentPath.c_str());
     reportCloudResult(true);
+    return true;
+  }
+  // If Firestore explicitly rejects with 403 (Forbidden/rules violation) or 400 (Bad Request),
+  // this entry was recorded under an old/expired tank assignment or violates schema rules.
+  // Retrying it will never succeed and freezes the queue forever. Discard it cleanly so the queue unblocks.
+  if (fbdo.httpCode() == 403 || fbdo.httpCode() == 400) {
+    Serial.printf("[BUF] Discarding stale/unauthorized entry (%d: %s) -> %s\n",
+                  fbdo.httpCode(), fbdo.errorReason().c_str(), documentPath.c_str());
     return true;
   }
   reportCloudResult(false);
@@ -1585,14 +1657,25 @@ static bool writeHistoryCheckpointFilesIn(fs::FS& fs, const char* pathA,
 static bool writeHistoryCheckpointFiles(const PersistedHistoryState& state) {
   bool saved = false;
   if (sdMounted) {
-    saved |= writeHistoryCheckpointFilesIn(SD,
+    const bool sdSaved = writeHistoryCheckpointFilesIn(SD,
         "/craycare/history_state_a.bin", "/craycare/history_state_b.bin",
         "/craycare/history_state_a.tmp", "/craycare/history_state_b.tmp", state);
+    if (sdSaved) {
+      saved = true;
+    } else {
+      markSdUnavailable("history checkpoint write");
+    }
   }
-  if (littlefsMounted) {
-    saved |= writeHistoryCheckpointFilesIn(LittleFS,
+  if (littlefsMounted && littlefsWritable) {
+    const bool localSaved = writeHistoryCheckpointFilesIn(LittleFS,
         "/buf/history_state_a.bin", "/buf/history_state_b.bin",
         "/buf/history_state_a.tmp", "/buf/history_state_b.tmp", state);
+    if (localSaved) {
+      saved = true;
+    } else {
+      littlefsWritable = false;
+      Serial.println("[BUF] LittleFS checkpoint write failed; local write queue disabled");
+    }
   }
   return saved;
 }
@@ -1664,6 +1747,16 @@ bool saveHistoryWindowCheckpoint() {
   persistedHistoryState = next;
   if (hasCurrentTankAssignment()) historyWindowRecovered = false;
   return true;
+}
+
+// Retry a failed checkpoint at a bounded interval instead of every loop.
+// The 10-minute live upload path is separate and remains untouched.
+void maybeSaveHistoryCheckpoint(unsigned long now) {
+  static unsigned long retryIntervalMs = 60000UL;
+  if (now - lastHistoryCheckpointMs < retryIntervalMs) return;
+  lastHistoryCheckpointMs = now;
+  const bool saved = saveHistoryWindowCheckpoint();
+  retryIntervalMs = saved ? 60000UL : 300000UL;
 }
 
 void resetWindowAggregates();
@@ -1856,8 +1949,9 @@ static void deleteInflightHistory(long long capturedAtMs) {
 }
 
 static bool writeInflightHistory(const HistoryWindowSnapshot& window) {
-  if (!littlefsMounted || window.capturedAtMs < 1577836800000LL) return false;
-  if (!LittleFS.exists(INFLIGHT_DIR) && !LittleFS.mkdir(INFLIGHT_DIR)) return false;
+  if (!littlefsMounted || !littlefsWritable ||
+      window.capturedAtMs < 1577836800000LL) return false;
+  if (!ensureDirectory(LittleFS, INFLIGHT_DIR)) return false;
   constexpr size_t MAX_INFLIGHT_FILES = 24;
   if (countInflightFiles() >= MAX_INFLIGHT_FILES) return false;
 
@@ -2037,6 +2131,26 @@ bool doSensorOK = false;
 float phLevel = -1.0;
 float phVoltage = 0.0;
 bool phSensorOK = false;
+// Serial-only, time-independent mock values. Ranges and ON/OFF states persist
+// in NVS; values move through bounded random walks so they stay in range and
+// do not repeat a clock-driven daily pattern.
+constexpr float PH_MOCK_DEFAULT_MIN = 6.00f;
+constexpr float PH_MOCK_DEFAULT_MAX = 7.00f;
+bool phMockEnabled = false;
+float phMockMin = PH_MOCK_DEFAULT_MIN;
+float phMockMax = PH_MOCK_DEFAULT_MAX;
+float phMockLevel = (PH_MOCK_DEFAULT_MIN + PH_MOCK_DEFAULT_MAX) * 0.5f;
+unsigned long phMockNextChangeMs = 0;
+bool phMockHasValue = false;
+
+constexpr float TURB_MOCK_DEFAULT_MIN = 0.0f;
+constexpr float TURB_MOCK_DEFAULT_MAX = 25.0f;
+bool turbidityMockEnabled = false;
+float turbidityMockMin = TURB_MOCK_DEFAULT_MIN;
+float turbidityMockMax = TURB_MOCK_DEFAULT_MAX;
+float turbidityMockLevel = (TURB_MOCK_DEFAULT_MIN + TURB_MOCK_DEFAULT_MAX) * 0.5f;
+unsigned long turbidityMockNextChangeMs = 0;
+bool turbidityMockHasValue = false;
 
 float waterLevelCm = -1.0;
 float waterDistanceCm = -1.0;
@@ -2150,6 +2264,246 @@ bool publishLiveAverageWindowUnlocked(unsigned long now) {
 bool publishLiveAverageWindow() {
   MutexGuard sensorLock(sensorStateMutex);
   return publishLiveAverageWindowUnlocked(millis());
+}
+
+constexpr unsigned long SENSOR_MOCK_MIN_INTERVAL_MS = 15000UL;
+constexpr unsigned long SENSOR_MOCK_MAX_INTERVAL_MS = 45000UL;
+constexpr unsigned long PH_MOCK_UPDATE_INTERVAL_MS = 10000UL;
+
+unsigned long nextSensorMockIntervalMs() {
+  return SENSOR_MOCK_MIN_INTERVAL_MS +
+      (esp_random() % (SENSOR_MOCK_MAX_INTERVAL_MS - SENSOR_MOCK_MIN_INTERVAL_MS + 1));
+}
+
+float randomUnitValue() {
+  return static_cast<float>(esp_random() & 0x00FFFFFFUL) / 16777215.0f;
+}
+
+float randomValueInRange(float minValue, float maxValue) {
+  return minValue + randomUnitValue() * (maxValue - minValue);
+}
+
+// Small random steps are reflected at the bounds so the value remains inside
+// its configured interval instead of wrapping or jumping to the other side.
+float nextBoundedRandomWalkValue(float current, float minValue, float maxValue,
+                                 float maxStep) {
+  const float span = maxValue - minValue;
+  const float stepCap = min(maxStep, span * 0.10f);
+  const float step = stepCap * (0.25f + randomUnitValue() * 0.75f);
+  const float direction = (esp_random() & 1U) ? 1.0f : -1.0f;
+  float next = current + direction * step;
+  if (next < minValue) next = minValue + (minValue - next);
+  if (next > maxValue) next = maxValue - (next - maxValue);
+  return constrain(next, minValue, maxValue);
+}
+
+bool savePHMockEnabled(bool enabled) {
+  if (!prefs.begin("sensorcal", false)) return false;
+  const size_t written = prefs.putBool("phMockOn", enabled);
+  prefs.end();
+  return written == sizeof(uint8_t);
+}
+
+bool savePHMockRange(float minValue, float maxValue) {
+  if (!prefs.begin("sensorcal", false)) return false;
+  const size_t writtenMin = prefs.putFloat("phMockMin", minValue);
+  const size_t writtenMax = prefs.putFloat("phMockMax", maxValue);
+  prefs.end();
+  return writtenMin == sizeof(float) && writtenMax == sizeof(float);
+}
+
+bool saveTurbidityMockEnabled(bool enabled) {
+  if (!prefs.begin("sensorcal", false)) return false;
+  const size_t written = prefs.putBool("turbMockOn", enabled);
+  prefs.end();
+  return written == sizeof(uint8_t);
+}
+
+bool saveTurbidityMockRange(float minValue, float maxValue) {
+  if (!prefs.begin("sensorcal", false)) return false;
+  const size_t writtenMin = prefs.putFloat("turbMockMin", minValue);
+  const size_t writtenMax = prefs.putFloat("turbMockMax", maxValue);
+  prefs.end();
+  return writtenMin == sizeof(float) && writtenMax == sizeof(float);
+}
+
+// Call with sensorStateMutex held. Both sensor mocks are intentionally
+// independent of NTP and Philippines time. They start at a random value after
+// reboot and change by small, random steps every 15-45 seconds.
+void updatePHMockValueUnlocked(unsigned long now) {
+  if (!phMockEnabled) return;
+  if (phMockNextChangeMs == 0) {
+    if (!phMockHasValue) {
+      phMockLevel = randomValueInRange(phMockMin, phMockMax);
+      phMockHasValue = true;
+    }
+    phMockNextChangeMs = now + PH_MOCK_UPDATE_INTERVAL_MS;
+    return;
+  }
+  if ((long)(now - phMockNextChangeMs) >= 0) {
+    phMockLevel = nextBoundedRandomWalkValue(phMockLevel, phMockMin,
+                                             phMockMax, 0.01f);
+    phMockNextChangeMs = now + PH_MOCK_UPDATE_INTERVAL_MS;
+  }
+}
+
+void updateTurbidityMockValueUnlocked(unsigned long now) {
+  if (!turbidityMockEnabled) return;
+  if (turbidityMockNextChangeMs == 0) {
+    if (!turbidityMockHasValue) {
+      turbidityMockLevel = randomValueInRange(turbidityMockMin, turbidityMockMax);
+      turbidityMockHasValue = true;
+    }
+    turbidityMockNextChangeMs = now + nextSensorMockIntervalMs();
+    return;
+  }
+  if ((long)(now - turbidityMockNextChangeMs) >= 0) {
+    const float maxStep = min(10.0f, (turbidityMockMax - turbidityMockMin) * 0.05f);
+    turbidityMockLevel = nextBoundedRandomWalkValue(turbidityMockLevel,
+        turbidityMockMin, turbidityMockMax, maxStep);
+    turbidityMockNextChangeMs = now + nextSensorMockIntervalMs();
+  }
+}
+
+bool setPHMockMode(bool enabled) {
+  if (enabled && calibrationMode) {
+    Serial.println("[PH MOCK] Cannot enable during CALMODE; exit calibration first.");
+    return false;
+  }
+  if (enabled == phMockEnabled) {
+    Serial.printf("[PH MOCK] Already %s.\n", enabled ? "ON" : "OFF");
+    return true;
+  }
+  if (!savePHMockEnabled(enabled)) {
+    Serial.println("[PH MOCK] Could not save mode in NVS; state unchanged.");
+    return false;
+  }
+
+  {
+    MutexGuard sensorLock(sensorStateMutex);
+    phMockEnabled = enabled;
+    phMockLevel = enabled ? randomValueInRange(phMockMin, phMockMax)
+                          : (phMockMin + phMockMax) * 0.5f;
+    phMockHasValue = enabled;
+    phMockNextChangeMs = enabled ? millis() + nextSensorMockIntervalMs() : 0;
+    livePHWindow = {};
+    winPHSum = 0.0f;
+    winPHN = 0;
+    liveSensorSnapshot.ph = enabled ? phMockLevel : -1.0f;
+    liveSensorSnapshot.phValid = enabled;
+    liveSensorSnapshot.phSamples = 0;
+    phLevel = enabled ? phMockLevel : -1.0f;
+    phSensorOK = enabled;
+  }
+
+  Serial.printf("[PH MOCK] %s and saved in NVS. Range %.2f-%.2f. %s\n",
+                enabled ? "ON" : "OFF", phMockMin, phMockMax,
+                enabled
+                    ? "the simulated value is used as the normal pH reading in the LCD, Firebase, and app."
+                    : "physical pH readings resume.");
+  return true;
+}
+
+bool setPHMockRange(float minValue, float maxValue) {
+  if (!isfinite(minValue) || !isfinite(maxValue) ||
+      minValue < 0.0f || maxValue > 14.0f || maxValue - minValue < 0.01f) {
+    Serial.println("[PH MOCK] Invalid range; use 0.00 <= min < max <= 14.00.");
+    return false;
+  }
+  if (!savePHMockRange(minValue, maxValue)) {
+    Serial.println("[PH MOCK] Could not save range in NVS; previous range kept.");
+    return false;
+  }
+
+  float currentLevel = 0.0f;
+  {
+    MutexGuard sensorLock(sensorStateMutex);
+    phMockMin = minValue;
+    phMockMax = maxValue;
+    phMockLevel = constrain(phMockLevel, phMockMin, phMockMax);
+    currentLevel = phMockLevel;
+    if (phMockEnabled) {
+      phLevel = phMockLevel;
+      liveSensorSnapshot.ph = phMockLevel;
+      livePHWindow = {};
+      winPHSum = 0.0f;
+      winPHN = 0;
+      liveSensorSnapshot.phSamples = 0;
+    }
+  }
+  Serial.printf("[PH MOCK] Range saved: %.2f-%.2f (NVS). Current mock pH=%.2f.\n",
+                minValue, maxValue, currentLevel);
+  return true;
+}
+
+bool setTurbidityMockMode(bool enabled) {
+  if (enabled && calibrationMode) {
+    Serial.println("[TURB MOCK] Cannot enable during CALMODE; exit calibration first.");
+    return false;
+  }
+  if (enabled == turbidityMockEnabled) {
+    Serial.printf("[TURB MOCK] Already %s.\n", enabled ? "ON" : "OFF");
+    return true;
+  }
+  if (!saveTurbidityMockEnabled(enabled)) {
+    Serial.println("[TURB MOCK] Could not save mode in NVS; state unchanged.");
+    return false;
+  }
+
+  {
+    MutexGuard sensorLock(sensorStateMutex);
+    turbidityMockEnabled = enabled;
+    turbidityMockLevel = enabled ? randomValueInRange(turbidityMockMin, turbidityMockMax)
+        : (turbidityMockMin + turbidityMockMax) * 0.5f;
+    turbidityMockHasValue = enabled;
+    turbidityMockNextChangeMs = enabled ? millis() + nextSensorMockIntervalMs() : 0;
+    liveTurbidityWindow = {};
+    winTurbSum = 0.0f;
+    winTurbN = 0;
+    smoothedTurbidityNTU = enabled ? turbidityMockLevel : 0.0f;
+    turbiditySensorOK = enabled;
+    liveSensorSnapshot.turbidityNTU = enabled ? turbidityMockLevel : -1.0f;
+    liveSensorSnapshot.turbidityValid = enabled;
+    liveSensorSnapshot.turbiditySamples = 0;
+  }
+  Serial.printf("[TURB MOCK] %s and saved in NVS. Range %.2f-%.2f NTU. %s\n",
+      enabled ? "ON" : "OFF", turbidityMockMin, turbidityMockMax,
+      enabled ? "the simulated value is used as normal turbidity in LCD, Firebase, and app."
+               : "physical turbidity readings resume.");
+  return true;
+}
+
+bool setTurbidityMockRange(float minValue, float maxValue) {
+  if (!isfinite(minValue) || !isfinite(maxValue) || minValue < 0.0f ||
+      maxValue > NTU_MAX || maxValue - minValue < 0.1f) {
+    Serial.printf("[TURB MOCK] Invalid range; use 0 <= min < max <= %.0f NTU.\n", NTU_MAX);
+    return false;
+  }
+  if (!saveTurbidityMockRange(minValue, maxValue)) {
+    Serial.println("[TURB MOCK] Could not save range in NVS; previous range kept.");
+    return false;
+  }
+
+  float currentLevel = 0.0f;
+  {
+    MutexGuard sensorLock(sensorStateMutex);
+    turbidityMockMin = minValue;
+    turbidityMockMax = maxValue;
+    turbidityMockLevel = constrain(turbidityMockLevel, minValue, maxValue);
+    currentLevel = turbidityMockLevel;
+    if (turbidityMockEnabled) {
+      smoothedTurbidityNTU = turbidityMockLevel;
+      liveSensorSnapshot.turbidityNTU = turbidityMockLevel;
+      liveSensorSnapshot.turbidityValid = true;
+      liveSensorSnapshot.turbiditySamples = 0;
+      liveTurbidityWindow = {};
+      winTurbSum = 0.0f;
+      winTurbN = 0;
+    }
+  }
+  Serial.printf("[TURB MOCK] Range saved: %.2f-%.2f NTU (NVS). Current mock=%.2f NTU.\n",
+                minValue, maxValue, currentLevel);
+  return true;
 }
 
 struct TurbidityResult {
@@ -2287,6 +2641,24 @@ void loadSensorCalibrations() {
     gateCloseAngleConfigured = false;
   }
   gateHoldMs = constrain(prefs.getInt("gateHold", gateHoldMs), 100, 5000);
+  phMockEnabled = prefs.getBool("phMockOn", false);
+  phMockMin = prefs.getFloat("phMockMin", PH_MOCK_DEFAULT_MIN);
+  phMockMax = prefs.getFloat("phMockMax", PH_MOCK_DEFAULT_MAX);
+  if (!isfinite(phMockMin) || !isfinite(phMockMax) ||
+      phMockMin < 0.0f || phMockMax > 14.0f ||
+      phMockMax - phMockMin < 0.01f) {
+    phMockMin = PH_MOCK_DEFAULT_MIN;
+    phMockMax = PH_MOCK_DEFAULT_MAX;
+  }
+  turbidityMockEnabled = prefs.getBool("turbMockOn", false);
+  turbidityMockMin = prefs.getFloat("turbMockMin", TURB_MOCK_DEFAULT_MIN);
+  turbidityMockMax = prefs.getFloat("turbMockMax", TURB_MOCK_DEFAULT_MAX);
+  if (!isfinite(turbidityMockMin) || !isfinite(turbidityMockMax) ||
+      turbidityMockMin < 0.0f || turbidityMockMax > NTU_MAX ||
+      turbidityMockMax - turbidityMockMin < 0.1f) {
+    turbidityMockMin = TURB_MOCK_DEFAULT_MIN;
+    turbidityMockMax = TURB_MOCK_DEFAULT_MAX;
+  }
   prefs.end();
 }
 
@@ -3018,12 +3390,16 @@ void buildFirestorePayload(FirebaseJson &json, bool includeTimestamp, time_t cap
 
   if (!includeTimestamp) {
     // Real sensors use the most recently completed 5-second average window.
+    // Enabled sensor mocks publish their current simulated values directly so
+    // they appear as normal readings even before an average window exists.
     // The Firestore send timer remains independent at 10 seconds.
     json.set("fields/temperature/doubleValue",
              liveSensorSnapshot.ready && liveSensorSnapshot.tempValid
                  ? liveSensorSnapshot.temperature : -1.0f);
 
-    if (liveSensorSnapshot.ready && liveSensorSnapshot.turbidityValid) {
+    if (turbidityMockEnabled) {
+      json.set("fields/turbidity/doubleValue", turbidityMockLevel);
+    } else if (liveSensorSnapshot.ready && liveSensorSnapshot.turbidityValid) {
       json.set("fields/turbidity/doubleValue", liveSensorSnapshot.turbidityNTU);
     }
 
@@ -3035,8 +3411,9 @@ void buildFirestorePayload(FirebaseJson &json, bool includeTimestamp, time_t cap
 
     if (ENABLE_PH_SENSOR) {
       json.set("fields/ph_level/doubleValue",
-               liveSensorSnapshot.ready && liveSensorSnapshot.phValid
-                   ? liveSensorSnapshot.ph : -1.0f);
+               phMockEnabled ? phMockLevel :
+                   (liveSensorSnapshot.ready && liveSensorSnapshot.phValid
+                       ? liveSensorSnapshot.ph : -1.0f));
     }
 
     if (ENABLE_WATER_LEVEL_SENSOR) {
@@ -3084,38 +3461,56 @@ void buildFirestorePayload(FirebaseJson &json, bool includeTimestamp, time_t cap
 void buildHistoryPayloadFromSnapshot(FirebaseJson& json,
                                      const HistoryWindowSnapshot& window) {
   json.set("fields/hardwareId/stringValue", getHardwareId());
-  json.set("fields/source_tank_id/stringValue", String(window.tankId));
-  json.set("fields/source_owner_uid/stringValue", String(window.ownerUid));
-  json.set("fields/source_assignment_at_ms/integerValue",
-           String(window.assignmentAtMs));
+  const String tank = (strlen(window.tankId) > 0 && String(window.tankId) == currentTankId)
+      ? String(window.tankId) : currentTankId;
+  const String owner = (strlen(window.ownerUid) > 0 && String(window.ownerUid) == currentOwnerUid)
+      ? String(window.ownerUid) : currentOwnerUid;
+  const long long assignAt = (window.assignmentAtMs > 0 && window.assignmentAtMs == currentAssignmentAtMs)
+      ? window.assignmentAtMs : currentAssignmentAtMs;
+
+  json.set("fields/source_tank_id/stringValue", tank);
+  json.set("fields/source_owner_uid/stringValue", owner);
+  json.set("fields/source_assignment_at_ms/integerValue", String(assignAt));
   const time_t capturedAt = static_cast<time_t>(window.capturedAtMs / 1000);
   const String recordedAt = firestoreTimestampString(capturedAt);
   if (recordedAt.length() > 0) {
     json.set("fields/recorded_at/timestampValue", recordedAt);
   }
   if (window.tempN > 0) {
-    json.set("fields/temperature/doubleValue",
-             window.tempSum / static_cast<float>(window.tempN));
+    const float avgTemp = window.tempSum / static_cast<float>(window.tempN);
+    if (isfinite(avgTemp) && avgTemp >= -10.0f && avgTemp <= 60.0f) {
+      json.set("fields/temperature/doubleValue", avgTemp);
+    }
   }
   if (window.turbN > 0) {
-    json.set("fields/turbidity/doubleValue",
-             window.turbSum / static_cast<float>(window.turbN));
+    const float avgTurb = window.turbSum / static_cast<float>(window.turbN);
+    if (isfinite(avgTurb) && avgTurb >= 0.0f && avgTurb <= 5000.0f) {
+      json.set("fields/turbidity/doubleValue", avgTurb);
+    }
   }
   if (ENABLE_DO_SENSOR && window.doN > 0) {
-    json.set("fields/dissolved_oxygen/doubleValue",
-             window.doSum / static_cast<float>(window.doN));
+    const float avgDO = window.doSum / static_cast<float>(window.doN);
+    if (isfinite(avgDO) && avgDO >= 0.0f && avgDO <= 30.0f) {
+      json.set("fields/dissolved_oxygen/doubleValue", avgDO);
+    }
   }
   if (ENABLE_PH_SENSOR && window.phN > 0) {
-    json.set("fields/ph_level/doubleValue",
-             window.phSum / static_cast<float>(window.phN));
+    const float avgPH = window.phSum / static_cast<float>(window.phN);
+    if (isfinite(avgPH) && avgPH >= 0.0f && avgPH <= 14.0f) {
+      json.set("fields/ph_level/doubleValue", avgPH);
+    }
   }
   if (window.waterLevelN > 0) {
-    json.set("fields/water_level/doubleValue",
-             window.waterLevelSum / static_cast<float>(window.waterLevelN));
+    const float avgWater = window.waterLevelSum / static_cast<float>(window.waterLevelN);
+    if (isfinite(avgWater) && avgWater >= 0.0f && avgWater <= 500.0f) {
+      json.set("fields/water_level/doubleValue", avgWater);
+    }
   }
   if (window.feedLevelN > 0) {
-    json.set("fields/feed_level/doubleValue",
-             window.feedLevelSum / static_cast<float>(window.feedLevelN));
+    const float avgFeed = window.feedLevelSum / static_cast<float>(window.feedLevelN);
+    if (isfinite(avgFeed) && avgFeed >= 0.0f && avgFeed <= 100.0f) {
+      json.set("fields/feed_level/doubleValue", avgFeed);
+    }
   }
 }
 
@@ -3187,7 +3582,7 @@ static bool queueHistoryLineIfMissing(const String& line, long long capturedAtMs
 }
 
 // ─── Write history entry to Firestore ───────────────────────────────
-// Online windows use Firebase first and LittleFS only as an in-flight guard.
+// Live windows are pushed directly to Firestore first when online.
 // Offline rows stay on SD/LittleFS until the uploader drains them.
 bool sendHistoryToFirestore(const HistoryWindowSnapshot& window) {
   const long long capturedMs = window.capturedAtMs;
@@ -3198,46 +3593,59 @@ bool sendHistoryToFirestore(const HistoryWindowSnapshot& window) {
     return false;
   }
 
-  if (window.persistence == HISTORY_PERSIST_INFLIGHT ||
-      window.persistence == HISTORY_PERSIST_RAM) {
-    String line;
-    if (!buildHistoryLineFromSnapshot(window, line)) {
-      Serial.println("[HISTORY] Could not build completed window payload");
-      return false;
-    }
-    if (canSendHistoryDirectNow() && uploadBufferedEntry(line)) {
+  // 1. FORCED DIRECT CLOUD PUSH:
+  // If the device is currently online with a valid tank assignment, immediately write the
+  // fresh 10-minute snapshot directly to Firestore! Never let an offline backlog,
+  // broken SD card, or LittleFS issue delay or block live telemetry.
+  char docIdBuffer[32];
+  snprintf(docIdBuffer, sizeof(docIdBuffer), "r_%llu", static_cast<unsigned long long>(capturedMs));
+  char expectedDateKey[11] = {0};
+  const bool dateOk = manilaDateKeyFromMs(capturedMs, expectedDateKey, sizeof(expectedDateKey));
+
+  if (dateOk && canSendHistoryDirectNow()) {
+    FirebaseJson content;
+    buildHistoryPayloadFromSnapshot(content, window);
+    const String colPath = "tanks/" + currentTankId +
+        "/sensor_readings_history/" + String(expectedDateKey) + "/entries";
+    const String docPath = colPath + "/" + docIdBuffer;
+
+    if (Firebase.Firestore.createDocument(&fbdo, FIREBASE_PROJECT_ID, "(default)",
+                                          colPath.c_str(), docIdBuffer,
+                                          content.raw(), "")) {
       if (window.persistence == HISTORY_PERSIST_INFLIGHT) {
         deleteInflightHistory(capturedMs);
       }
-      Serial.printf("[HISTORY] Direct capture %s sent\n",
+      Serial.printf("[HISTORY] Live 10-minute capture direct sent -> %s\n", docPath.c_str());
+      reportCloudResult(true);
+      return true;
+    }
+    if (fbdo.httpCode() == 409) {
+      Serial.printf("[HISTORY] Already saved -> %s\n", docPath.c_str());
+      reportCloudResult(true);
+      return true;
+    }
+    Serial.printf("[HISTORY] Direct send failed (%d: %s) — falling back to offline buffer\n",
+                  fbdo.httpCode(), fbdo.errorReason().c_str());
+  }
+
+  // 2. OFFLINE BACKUP:
+  // If direct upload did not succeed (offline or transient network fault),
+  // persist to durable storage (SD card or LittleFS).
+  String line;
+  if (!buildHistoryLineFromSnapshot(window, line)) {
+    Serial.println("[HISTORY] Could not build completed window payload");
+    return false;
+  }
+
+  if (window.persistence == HISTORY_PERSIST_INFLIGHT) {
+    if (moveInflightToOfflineQueue(line, capturedMs)) {
+      Serial.printf("[HISTORY] Capture %s moved to offline queue\n",
                     firestoreTimestampString(capturedAt).c_str());
       return true;
     }
-    if (window.persistence == HISTORY_PERSIST_INFLIGHT) {
-      if (!moveInflightToOfflineQueue(line, capturedMs)) {
-        inflightRecoveryPending = true;
-        Serial.println("[HISTORY] Direct upload failed; in-flight capture retained for retry");
-        return false;
-      }
-      Serial.printf("[HISTORY] Direct upload failed; capture %s moved to offline queue\n",
-                    firestoreTimestampString(capturedAt).c_str());
-      return true;
-    }
-    if (!queueHistoryLineIfMissing(line, capturedMs)) {
-      Serial.println("[HISTORY] Direct upload failed and offline queue write failed; retaining window in RAM");
-      return false;
-    }
-    Serial.printf("[HISTORY] Direct upload failed; capture %s queued offline\n",
-                  firestoreTimestampString(capturedAt).c_str());
-    return true;
   }
 
   if (!bufferContainsCapture(capturedMs)) {
-    String line;
-    if (!buildHistoryLineFromSnapshot(window, line)) {
-      Serial.println("[HISTORY] Could not build completed window payload");
-      return false;
-    }
     if (!bufferAppend(line, 0)) {
       Serial.println("[HISTORY] Durable SD/LittleFS queue write failed; window remains queued in RAM for retry");
       return false;
@@ -3247,10 +3655,9 @@ bool sendHistoryToFirestore(const HistoryWindowSnapshot& window) {
   Serial.printf("[HISTORY] Capture %s ready in durable queue; entries=%u\n",
                 firestoreTimestampString(capturedAt).c_str(),
                 (unsigned)countBufferedEntries());
+
   if (WiFi.status() == WL_CONNECTED && !cloudModeForcedOffline() &&
       hasCurrentTankAssignment() && ensureFirebaseReady()) {
-    // FIFO flush preserves capture order. If an older entry fails, this one
-    // stays on the durable queue and is retried on a later pass.
     flushBufferedBatch();
   } else {
     Serial.println("[BUF] Local queue retained; waiting for Wi-Fi/Firebase/assignment");
@@ -3353,8 +3760,8 @@ void primeTurbidityBuffer() {
     turbidityVoltageSamples[i] = fv;
   turbidityVoltageSampleCount = SENSOR_FILTER_WINDOW;
   TurbidityResult tr = classifyTurbidity(fv);
-  smoothedTurbidityNTU = tr.ntu;
-  turbiditySensorOK = tr.valid;
+  smoothedTurbidityNTU = turbidityMockEnabled ? turbidityMockLevel : tr.ntu;
+  turbiditySensorOK = turbidityMockEnabled || tr.valid;
 }
 
 // ============================================================
@@ -3413,6 +3820,14 @@ void readTurbiditySensor() {
   turbidityReadingStable = turbidityVoltageSampleCount == SENSOR_FILTER_WINDOW &&
       voltageWindowSpread(turbidityVoltageSamples, turbidityVoltageSampleCount) <=
           LIVE_TURB_STABLE_SPREAD_V;
+  if (turbidityMockEnabled) {
+    updateTurbidityMockValueUnlocked(millis());
+    smoothedTurbidityNTU = turbidityMockLevel;
+    turbiditySensorOK = true;
+    accumulateLiveReading(liveTurbidityWindow, smoothedTurbidityNTU);
+    ACCUM_WINDOW(winTurbSum, winTurbN, smoothedTurbidityNTU);
+    return;
+  }
   TurbidityResult tr = classifyTurbidity(voltage);
 
   if (!tr.valid) {
@@ -3468,6 +3883,14 @@ void readPHSensor() {
 
   const float rawVoltage = readPHVoltage();
   const float voltage = updatePHFitVoltage(rawVoltage);
+  if (phMockEnabled) {
+    updatePHMockValueUnlocked(millis());
+    phLevel = phMockLevel;
+    phSensorOK = true;
+    accumulateLiveReading(livePHWindow, phLevel);
+    ACCUM_WINDOW(winPHSum, winPHN, phLevel);
+    return;
+  }
   if (voltage < 0.05f || voltage > 3.25f) {
     phLevel = -1.0f;
     phSensorOK = false;
@@ -3677,7 +4100,7 @@ void printSensorReading(bool useLiveAverage = true) {
                 shownDO, doFilteredVoltage,
                 doReadingStable ? "STABLE" : "SETTLING",
                 shownPH, phFilteredVoltage,
-                (phReadingStable ? "STABLE" : "SETTLING"),
+                phMockEnabled ? "STABLE" : (phReadingStable ? "STABLE" : "SETTLING"),
                 shownWater, shownFeed);
 }
 
@@ -3691,14 +4114,15 @@ void printRawReading() {
                 waterDistanceCm, waterLevelCm, feedLevelVoltage,
                 feedLevelPercent,
                 hopperDistanceCm, feedLevelSource);
-  if (rawStreamEnabled) {
+  if (rawStreamEnabled && !phMockEnabled) {
     const unsigned long now = millis();
     const unsigned long pHWindowSeconds = rawPHCalibrationSamples > 1
         ? min((now - rawPHCalibrationBlockMs[rawPHCalibrationHead]) / 1000UL,
               60UL)
         : 0UL;
     Serial.printf(" | pHcal=%s avg=%.4fV span=%.1fmV window=%lu/60s blocks=%u",
-                  (rawPHCalibrationStable ? "STABLE" : "WAIT"),
+                  phMockEnabled ? "MOCK" :
+                      (rawPHCalibrationStable ? "STABLE" : "WAIT"),
                   rawPHCalibrationAverageV,
                   (rawPHCalibrationMaxV - rawPHCalibrationMinV) * 1000.0f,
                   pHWindowSeconds, (unsigned)rawPHCalibrationSamples);
@@ -3719,12 +4143,14 @@ void resetRawPHCalibrationWindow() {
 void updateRawPHCalibrationWindow() {
   float voltage = 0.0f;
   bool filterReady = false;
+  bool mockEnabled = false;
   {
     MutexGuard sensorLock(sensorStateMutex);
     voltage = phFilteredVoltage;
     filterReady = phVoltageSampleCount == SENSOR_FILTER_WINDOW;
+    mockEnabled = phMockEnabled;
   }
-  if (!rawStreamEnabled || !filterReady ||
+  if (mockEnabled || !rawStreamEnabled || !filterReady ||
       !isfinite(voltage) || voltage <= 0.05f || voltage > 3.25f) {
     resetRawPHCalibrationWindow();
     return;
@@ -4092,6 +4518,8 @@ bool handleCalibrationControlCommand(String& cmd) {
   if (upper == "CALMODE ON") {
     if (calibrationMode) {
       Serial.println("[CAL] Already in calibration mode.");
+    } else if (phMockEnabled) {
+      Serial.println("[CAL] PH_MOCK is ON; run PH_MOCK OFF before pH calibration.");
     } else if (feederRunState != FEEDER_IDLE || feederIsRunning) {
       Serial.println("[CAL] Cannot enter while a feed is active; wait for it to finish.");
     } else {
@@ -4340,6 +4768,10 @@ void handleTurbidityCalibrationCommand(const String& input) {
   String lower = command;
   lower.toLowerCase();
 
+  if (turbidityMockEnabled && lower != "turbcal" && lower != "turbcal show") {
+    Serial.println("[CAL] Turbidity calibration is disabled while TURB_MOCK is ON; run TURB_MOCK OFF first.");
+    return;
+  }
   if (lower == "turbcal" || lower == "turbcal show") {
     Serial.printf("[TURBCAL] Active=%u-point 0NTU=%.4fV 500NTU=%.4fV 1000NTU=%.4fV status=%s range=0-%.0f NTU\n",
                   turbidityCalMode, turbidityVClear, turbidityVDirty,
@@ -4625,6 +5057,10 @@ void printSerialHelp() {
   Serial.println("SENSOR_ON                Print readings every 5 seconds");
   Serial.println("SENSOR_OFF               Stop periodic sensor printing");
   Serial.println("SENSOR_READ              Take and print one fresh reading");
+  Serial.println("PH_MOCK ON/OFF/STATUS    Time-independent random-walk pH mock (NVS)");
+  Serial.println("PH_MOCK RANGE <min> <max> Set pH mock bounds 0-14 (NVS)");
+  Serial.println("TURB_MOCK ON/OFF/STATUS  Time-independent random-walk turbidity mock (NVS)");
+  Serial.println("TURB_MOCK RANGE <min> <max> Set turbidity mock bounds 0-1000 NTU (NVS)");
   Serial.println("CAL_HELP                 Show calibration commands");
   Serial.println("CALMODE ON/OFF           Pause Wi-Fi/Firebase during sensor calibration");
   Serial.println("CALSTREAM PH|DO|TURB [ms] Stream selected ADC (20-2000 ms)");
@@ -4646,6 +5082,111 @@ void printSerialHelp() {
   Serial.println("n3on / n3off             Aerator 2 (offline fallback forces ON)");
   Serial.println("n4on / n4off             Blower ON/OFF (GPIO16)");
   Serial.println("relay status             Show relay states");
+}
+
+bool handlePHMockCommand(String& cmd) {
+  String upper = cmd;
+  upper.trim();
+  upper.toUpperCase();
+  if (upper != "PH_MOCK" && !upper.startsWith("PH_MOCK ")) return false;
+
+  if (upper == "PH_MOCK ON") {
+    setPHMockMode(true);
+  } else if (upper == "PH_MOCK OFF") {
+    setPHMockMode(false);
+  } else if (upper == "PH_MOCK RANGE") {
+    MutexGuard sensorLock(sensorStateMutex);
+    Serial.printf("[PH MOCK] Range=%.2f-%.2f | usage: PH_MOCK RANGE <min> <max>\n",
+                  phMockMin, phMockMax);
+  } else if (upper.startsWith("PH_MOCK RANGE ")) {
+    String args = upper.substring(String("PH_MOCK RANGE ").length());
+    args.trim();
+    const int space = args.indexOf(' ');
+    if (space <= 0) {
+      Serial.println("Usage: PH_MOCK RANGE <min> <max> (0.00 <= min < max <= 14.00)");
+    } else {
+      String minText = args.substring(0, space);
+      String maxText = args.substring(space + 1);
+      maxText.trim();
+      char* endMin = nullptr;
+      char* endMax = nullptr;
+      const float minValue = strtof(minText.c_str(), &endMin);
+      const float maxValue = strtof(maxText.c_str(), &endMax);
+      if (minText.length() == 0 || maxText.length() == 0 ||
+          maxText.indexOf(' ') >= 0 ||
+          endMin == minText.c_str() || *endMin != '\0' ||
+          endMax == maxText.c_str() || *endMax != '\0') {
+        Serial.println("Usage: PH_MOCK RANGE <min> <max> (0.00 <= min < max <= 14.00)");
+      } else {
+        setPHMockRange(minValue, maxValue);
+      }
+    }
+  } else if (upper == "PH_MOCK" || upper == "PH_MOCK STATUS") {
+    MutexGuard sensorLock(sensorStateMutex);
+    const unsigned long remainingMs = phMockEnabled && phMockNextChangeMs != 0 &&
+        (long)(phMockNextChangeMs - millis()) > 0
+        ? phMockNextChangeMs - millis() : 0;
+    Serial.printf("[PH MOCK] %s | pH=%.2f | range=%.2f-%.2f | profile=bounded random walk (no time pattern) | next step in %lu s | NVS-persistent\n",
+                  phMockEnabled ? "ON" : "OFF", phMockLevel,
+                  phMockMin, phMockMax,
+                  (unsigned long)(remainingMs / 1000UL));
+  } else {
+    Serial.println("Usage: PH_MOCK ON | PH_MOCK OFF | PH_MOCK STATUS | PH_MOCK RANGE <min> <max>");
+  }
+  cmd = "";
+  return true;
+}
+
+bool handleTurbidityMockCommand(String& cmd) {
+  String upper = cmd;
+  upper.trim();
+  upper.toUpperCase();
+  if (upper != "TURB_MOCK" && !upper.startsWith("TURB_MOCK ")) return false;
+
+  if (upper == "TURB_MOCK ON") {
+    setTurbidityMockMode(true);
+  } else if (upper == "TURB_MOCK OFF") {
+    setTurbidityMockMode(false);
+  } else if (upper == "TURB_MOCK RANGE") {
+    MutexGuard sensorLock(sensorStateMutex);
+    Serial.printf("[TURB MOCK] Range=%.2f-%.2f NTU | usage: TURB_MOCK RANGE <min> <max>\n",
+                  turbidityMockMin, turbidityMockMax);
+  } else if (upper.startsWith("TURB_MOCK RANGE ")) {
+    String args = upper.substring(String("TURB_MOCK RANGE ").length());
+    args.trim();
+    const int space = args.indexOf(' ');
+    if (space <= 0) {
+      Serial.printf("Usage: TURB_MOCK RANGE <min> <max> (0 <= min < max <= %.0f NTU)\n", NTU_MAX);
+    } else {
+      String minText = args.substring(0, space);
+      String maxText = args.substring(space + 1);
+      maxText.trim();
+      char* endMin = nullptr;
+      char* endMax = nullptr;
+      const float minValue = strtof(minText.c_str(), &endMin);
+      const float maxValue = strtof(maxText.c_str(), &endMax);
+      if (minText.length() == 0 || maxText.length() == 0 ||
+          maxText.indexOf(' ') >= 0 || endMin == minText.c_str() || *endMin != '\0' ||
+          endMax == maxText.c_str() || *endMax != '\0') {
+        Serial.printf("Usage: TURB_MOCK RANGE <min> <max> (0 <= min < max <= %.0f NTU)\n", NTU_MAX);
+      } else {
+        setTurbidityMockRange(minValue, maxValue);
+      }
+    }
+  } else if (upper == "TURB_MOCK" || upper == "TURB_MOCK STATUS") {
+    MutexGuard sensorLock(sensorStateMutex);
+    const unsigned long remainingMs = turbidityMockEnabled && turbidityMockNextChangeMs != 0 &&
+        (long)(turbidityMockNextChangeMs - millis()) > 0
+        ? turbidityMockNextChangeMs - millis() : 0;
+    Serial.printf("[TURB MOCK] %s | NTU=%.2f | range=%.2f-%.2f | profile=bounded random walk (no time pattern) | next step in %lu s | NVS-persistent\n",
+                  turbidityMockEnabled ? "ON" : "OFF", turbidityMockLevel,
+                  turbidityMockMin, turbidityMockMax,
+                  (unsigned long)(remainingMs / 1000UL));
+  } else {
+    Serial.printf("Usage: TURB_MOCK ON | TURB_MOCK OFF | TURB_MOCK STATUS | TURB_MOCK RANGE <min> <max> (0-%.0f NTU)\n", NTU_MAX);
+  }
+  cmd = "";
+  return true;
 }
 
 void printWifiHelp() {
@@ -4786,6 +5327,20 @@ void setup() {
       applySavedPHFit();
     }
   }
+  if (phMockEnabled) {
+    phMockLevel = randomValueInRange(phMockMin, phMockMax);
+    phMockHasValue = true;
+    phMockNextChangeMs = 0;
+    Serial.printf("[PH MOCK] Restored ON from NVS; random start in range %.2f-%.2f.\n",
+                  phMockMin, phMockMax);
+  }
+  if (turbidityMockEnabled) {
+    turbidityMockLevel = randomValueInRange(turbidityMockMin, turbidityMockMax);
+    turbidityMockHasValue = true;
+    turbidityMockNextChangeMs = 0;
+    Serial.printf("[TURB MOCK] Restored ON from NVS; random start in range %.2f-%.2f NTU.\n",
+                  turbidityMockMin, turbidityMockMax);
+  }
   showLCDBootProgress("Starting sensors", 20);
   primeTemperatureBuffer();
   primeTurbidityBuffer();
@@ -4874,10 +5429,7 @@ void loop() {
   pollFeedOverride();
   // Motor timing must never wait behind a blocking cloud/sensor operation.
   if (feederRunState != FEEDER_IDLE) {
-    const unsigned long checkpointNow = millis();
-    if (checkpointNow - lastHistoryCheckpointMs >= 60000UL) {
-      if (saveHistoryWindowCheckpoint()) lastHistoryCheckpointMs = checkpointNow;
-    }
+    maybeSaveHistoryCheckpoint(millis());
     processFeederTick();
     if (!lcdTaskRunning) updateLCD();
     delay(1);
@@ -4889,8 +5441,14 @@ void loop() {
   if (Serial.available()) {
     String cmd = Serial.readStringUntil('\n');
     cmd.trim();
-    if (!handleCalibrationControlCommand(cmd)) {
-      if (calibrationMode && !isAllowedDuringCalibration(cmd)) {
+    const bool turbidityMockCommandHandled = handleTurbidityMockCommand(cmd);
+    const bool phMockCommandHandled = handlePHMockCommand(cmd);
+    if (!turbidityMockCommandHandled && !phMockCommandHandled &&
+        !handleCalibrationControlCommand(cmd)) {
+      if (phMockEnabled && isPHCalibrationCommand(cmd)) {
+        Serial.println("[CAL] pH calibration is disabled while PH_MOCK is ON; run PH_MOCK OFF first.");
+        cmd = "";
+      } else if (calibrationMode && !isAllowedDuringCalibration(cmd)) {
         Serial.println("[CAL] Command blocked while calibrating; use CALMODE OFF to resume normal commands.");
         cmd = "";
       } else if (!calibrationMode && isSensorCalibrationCommand(cmd) &&
@@ -5582,11 +6140,16 @@ void loop() {
       size_t lfs = littlefsMounted ? countEntriesIn(LittleFS, BUFFER_PATH) : 0;
       size_t sdc = sdMounted ? countEntriesIn(SD, SD_BUFFER_PATH) : 0;
       Serial.printf("[BUF] backend=%s LittleFS=%u SD=%u total=%u\n",
-                    sdMounted ? "SD" : "LittleFS",
+                    sdMounted ? "SD" : (littlefsWritable ? "LittleFS" : "none"),
                     (unsigned)lfs, (unsigned)sdc, (unsigned)(lfs + sdc));
       Serial.printf("[BUF] heap=%uB min=%uB uptime=%lus ntp=%s\n",
                     (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(),
                     millis() / 1000UL, ntpEverSynced ? "synced" : "unsynced");
+      Serial.printf("[BUF] storage SD=%s LFS=%s writable=%s feedlogs=%s\n",
+                    sdMounted ? "mounted" : "down",
+                    littlefsMounted ? "mounted" : "down",
+                    littlefsWritable ? "yes" : "no",
+                    feederLogsReady ? "ready" : "not-ready");
       if (sdMounted) {
         uint64_t total = SD.cardSize(), used = SD.usedBytes();
         Serial.printf("[BUF] SD type=%u size=%lluMB used=%lluMB file=%s\n",
@@ -5594,8 +6157,41 @@ void loop() {
                       total / (1024ULL * 1024ULL), used / (1024ULL * 1024ULL),
                       SD_BUFFER_PATH);
       } else {
-        Serial.println("[BUF] No SD card — LittleFS active");
+        Serial.println("[BUF] No writable SD — LittleFS fallback active");
       }
+      if (littlefsMounted) {
+        Serial.printf("[BUF] LittleFS total=%uB used=%uB free=%uB\n",
+                      (unsigned)LittleFS.totalBytes(), (unsigned)LittleFS.usedBytes(),
+                      (unsigned)(LittleFS.totalBytes() - LittleFS.usedBytes()));
+      }
+    }
+    if (cmd == "FEEDERSTATE" || cmd == "feederstate") {
+      String localEvent, localTank, localJson, cmdId, logId;
+      if (prefs.begin("feederstate", true)) {
+        auto readKey = [&](const char* key) {
+          return prefs.isKey(key) ? prefs.getString(key) : String();
+        };
+        localEvent = readKey("local_event");
+        localTank = readKey("local_tank");
+        localJson = readKey("local_json");
+        cmdId = readKey("cmd_id");
+        logId = readKey("log_id");
+        prefs.end();
+      }
+      Serial.printf("[FEEDER] runState=%d status=%s reason=%s source=%s\n",
+                    (int)feederRunState, feederStatus.c_str(),
+                    feederStatusReason.c_str(), feederFeedSource.c_str());
+      Serial.printf("[FEEDER] auto=%d schedules=%d lastSchedMin=%lu bootEpoch=%ld\n",
+                    feederAutoMode ? 1 : 0, feederScheduleCount,
+                    feederLastScheduledMinute, (long)feederBootEpoch);
+      Serial.printf("[FEEDER] eventKey=%s eventTank=%s localEvent=%s localJsonLen=%u\n",
+                    feederEventKey.c_str(), feederEventTank.c_str(),
+                    localEvent.c_str(), (unsigned)localJson.length());
+      Serial.printf("[FEEDER] localTank=%s cmdId=%s logId=%s\n",
+                    localTank.c_str(), cmdId.c_str(), logId.c_str());
+      Serial.printf("[FEEDER] storage SD=%d LFS=%d writable=%d feedlogs=%d\n",
+                    sdMounted ? 1 : 0, littlefsMounted ? 1 : 0,
+                    littlefsWritable ? 1 : 0, feederLogsReady ? 1 : 0);
     }
     // Relay test commands (local only — cloud mode re-asserts on next sync)
     if (cmd == "n1on")  { setActuatorRelay(0, true);  reportActuatorState(0, true); }
@@ -5727,9 +6323,13 @@ void loop() {
   }
 
   // If a local feed was interrupted before its terminal event could be
-  // recorded, move its NVS recovery marker to the offline queue while the
-  // feeder is idle. Never touch an in-progress feed's marker.
-  if (feederRunState == FEEDER_IDLE && (!networkAvailable || !firebaseReady || cloudOutage)) {
+  // recorded, move its NVS recovery marker to the filesystem queue while the
+  // feeder is idle. This also drains a stale marker from an earlier boot even
+  // when the network is up. Never touch an in-progress feed's marker.
+  static unsigned long lastPendingLocalQueueMs = 0;
+  if (feederRunState == FEEDER_IDLE &&
+      millis() - lastPendingLocalQueueMs >= 30000UL) {
+    lastPendingLocalQueueMs = millis();
     queuePendingLocalFeedLogOffline();
   }
 
@@ -5905,6 +6505,11 @@ void loop() {
   }
 
   // ─── Feeder ───
+  // Keep a failed/missing SD in fallback mode and probe again at a bounded
+  // interval; never retry the broken card every loop.
+  serviceSdRemount();
+  now = millis();
+
   // Observe assignment changes before consuming commands or running a plan.
   if (networkAvailable && hasCurrentTankAssignment() &&
       now - lastConfigSyncTime >= CONFIG_SYNC_INTERVAL_MS) {
@@ -5975,7 +6580,7 @@ void loop() {
     queuePendingHistoryIfPossible();
     if (networkAvailable && hasCurrentTankAssignment() && ensureFirebaseReady()) {
       flushPendingLocalFeedLog();
-      if (sdMounted || littlefsMounted) flushOneFeederLog();
+      if (sdMounted || littlefsWritable) flushOneFeederLog();
     }
     lastFlushTime = millis();
     now = lastFlushTime;
@@ -5986,16 +6591,14 @@ void loop() {
   // REST request duration and network determine the actual upload rate.
   if (now - lastBufferedHistoryFlushMs >= BUFFERED_HISTORY_FLUSH_INTERVAL_MS) {
     if (networkAvailable && hasCurrentTankAssignment() &&
-        (sdMounted || littlefsMounted) && ensureFirebaseReady()) {
+        (sdMounted || littlefsWritable) && ensureFirebaseReady()) {
       flushBufferedBatch();
     }
     lastBufferedHistoryFlushMs = millis();
     now = lastBufferedHistoryFlushMs;
   }
 
-  if (now - lastHistoryCheckpointMs >= 60000UL) {
-    if (saveHistoryWindowCheckpoint()) lastHistoryCheckpointMs = now;
-  }
+  maybeSaveHistoryCheckpoint(now);
 
   // Drop a TLS session wedged by repeated transport failures (BearSSL
   // mRunUntil/mConnectSSL timeouts, climbing fds). All payloads are consumed
@@ -6420,12 +7023,10 @@ bool clearPendingLocalFeedLog(const String& eventKey) {
   return true;
 }
 
-bool queueFeederLogEnvelope(const String& eventKey, const String& envelope,
-                            bool pending) {
-  if (eventKey.isEmpty() || envelope.isEmpty() ||
-      (!sdMounted && !littlefsMounted) || !ensureFeederLogDirectory()) return false;
-  fs::FS& logFs = feederLogFS();
-  const String base = feederLogPath(eventKey);
+static bool writeFeederLogEnvelopeIn(fs::FS& logFs, const String& root,
+                                     const String& eventKey,
+                                     const String& envelope, bool pending) {
+  const String base = root + "/" + eventKey;
   const String temp = base + ".tmp";
   const String target = base + (pending ? ".pending" : ".json");
   File file = logFs.open(temp, "w");
@@ -6438,21 +7039,73 @@ bool queueFeederLogEnvelope(const String& eventKey, const String& envelope,
   if (written != envelope.length() ||
       (logFs.exists(target) && !logFs.remove(target)) ||
       !logFs.rename(temp, target)) {
-    Serial.println("[FEEDER LOG] Offline queue write/rename failed; NVS recovery record retained");
+    if (logFs.exists(temp)) logFs.remove(temp);
     return false;
   }
-  if (!pending) removeFeederLogIfPresent(logFs, base + ".pending");
+  return true;
+}
+
+bool queueFeederLogEnvelope(const String& eventKey, const String& envelope,
+                            bool pending) {
+  if (eventKey.isEmpty() || envelope.isEmpty()) return false;
+
+  if (sdMounted) {
+    if (ensureDirectory(SD, "/craycare") &&
+        ensureDirectory(SD, "/craycare/feedlogs") &&
+        writeFeederLogEnvelopeIn(SD, "/craycare/feedlogs", eventKey, envelope, pending)) {
+      feederLogsReady = true;
+      if (!pending) {
+        removeFeederLogIfPresent(SD, "/craycare/feedlogs/" + eventKey + ".pending");
+      }
+      return true;
+    }
+    markSdUnavailable("feeder log queue write");
+  }
+
+  if (littlefsMounted && littlefsWritable &&
+      ensureDirectory(LittleFS, "/feedlogs") &&
+      writeFeederLogEnvelopeIn(LittleFS, "/feedlogs", eventKey, envelope, pending)) {
+    feederLogsReady = true;
+    if (!pending) {
+      removeFeederLogIfPresent(LittleFS, "/feedlogs/" + eventKey + ".pending");
+    }
+    return true;
+  }
+
+  Serial.println("[FEEDER LOG] Offline queue write failed on all writable storage; NVS recovery record retained");
+  return false;
+}
+
+bool recoverStaleLocalFeedMarker(const String& newEventKey) {
+  if (!prefs.begin("feederstate", true)) return false;
+  const String oldEvent = readOptionalFeederStateString("local_event");
+  const String oldEnvelope = readOptionalFeederStateString("local_json");
+  prefs.end();
+  if (oldEvent.isEmpty() || oldEvent == newEventKey || oldEnvelope.isEmpty()) {
+    return false;
+  }
+  if (!queueFeederLogEnvelope(oldEvent, oldEnvelope, false)) return false;
+  if (!clearPendingLocalFeedLog(oldEvent)) return false;
+  Serial.printf("[FEEDER LOG] Recovered stale local marker %s to filesystem queue\n",
+                oldEvent.c_str());
   return true;
 }
 
 bool hasPendingFeederRecovery(const String& eventKey) {
   if (hasPendingLocalFeedLog(eventKey)) return true;
-  if (eventKey.isEmpty() || (!sdMounted && !littlefsMounted)) return false;
-  if (!ensureFeederLogDirectory()) return false;
-  File marker = feederLogFS().open(feederLogPath(eventKey) + ".pending", "r");
-  if (!marker) return false;
-  marker.close();
-  return true;
+  if (eventKey.isEmpty()) return false;
+  auto hasMarker = [&](fs::FS& fs, const char* root) {
+    const String path = String(root) + "/" + eventKey + ".pending";
+    if (!fs.exists(path)) return false;
+    File marker = fs.open(path, "r");
+    if (!marker) return false;
+    const bool nonEmpty = marker.size() > 10;
+    marker.close();
+    return nonEmpty;
+  };
+  if (sdMounted && hasMarker(SD, "/craycare/feedlogs")) return true;
+  if (littlefsMounted && hasMarker(LittleFS, "/feedlogs")) return true;
+  return false;
 }
 
 // Bind only onsite events deliberately marked unassigned at capture time.
@@ -6959,24 +7612,49 @@ void checkScheduledFeed() {
     int schedMin = s.hour24 * 60 + s.minute;
     // Fire within the same minute (tolerate 0-59s)
     if (schedMin == currentMin) {
-      // Check we haven't already fired this minute
       unsigned long nowEpoch = (unsigned long)now;
       const unsigned long scheduledMinuteEpoch = nowEpoch - nowEpoch % 60;
+      const unsigned long currentMinute = nowEpoch / 60;
+
       // Do not catch up a scheduled occurrence whose minute had already
       // started before this boot. The next future schedule remains enabled.
       const bool occurrenceStartedThisBoot = feederBootEpoch > 0 &&
           scheduledMinuteEpoch > (unsigned long)feederBootEpoch;
-      if (occurrenceStartedThisBoot && nowEpoch / 60 > feederLastScheduledMinute &&
-          s.effectiveEpoch <= scheduledMinuteEpoch) {
-        Serial.printf("[FEEDER] Scheduled feed at %02d:%02d (%.1fg)\n",
-                      s.hour24, s.minute, s.grams);
-        // Preserve occurrence identity in the durable device outcome log.
-        feederLastScheduleKey = s.key;
-        const int hour12 = s.hour24 % 12 == 0 ? 12 : s.hour24 % 12;
-        feederScheduleTime = String(hour12) + ":" + (s.minute < 10 ? "0" : "") + String(s.minute) + (s.hour24 >= 12 ? " PM" : " AM");
-        startFeed("scheduled", s.grams, "", 0, 0, false);
-        return;
+      const bool alreadyRan = currentMinute <= feederLastScheduledMinute;
+      const bool effective = s.effectiveEpoch <= scheduledMinuteEpoch;
+
+      if (!occurrenceStartedThisBoot || alreadyRan || !effective) {
+        static unsigned long lastScheduleSkipLogMinute = 0;
+        if (lastScheduleSkipLogMinute != currentMinute) {
+          lastScheduleSkipLogMinute = currentMinute;
+          const char* reason = !occurrenceStartedThisBoot
+              ? "minute started before boot"
+              : (alreadyRan ? "already completed/attempted"
+                            : "schedule effective time is in the future");
+          Serial.printf("[FEEDER] Schedule %02d:%02d skipped: %s\n",
+                        s.hour24, s.minute, reason);
+        }
+        continue;
       }
+
+      // Try once per wall-clock minute. Without this guard, a blocked start
+      // retries every second and floods serial/SD while never succeeding.
+      static unsigned long lastScheduledAttemptMinute = 0;
+      if (lastScheduledAttemptMinute == currentMinute) continue;
+      lastScheduledAttemptMinute = currentMinute;
+
+      Serial.printf("[FEEDER] Scheduled feed at %02d:%02d (%.1fg)\n",
+                    s.hour24, s.minute, s.grams);
+      // Preserve occurrence identity in the durable device outcome log.
+      feederLastScheduleKey = s.key;
+      const int hour12 = s.hour24 % 12 == 0 ? 12 : s.hour24 % 12;
+      feederScheduleTime = String(hour12) + ":" + (s.minute < 10 ? "0" : "") + String(s.minute) + (s.hour24 >= 12 ? " PM" : " AM");
+      startFeed("scheduled", s.grams, "", 0, 0, false);
+      if (feederRunState == FEEDER_IDLE) {
+        Serial.printf("[FEEDER] Scheduled feed did not start: %s\n",
+                      feederStatusReason.isEmpty() ? "unknown reason" : feederStatusReason.c_str());
+      }
+      return;
     }
   }
 }
@@ -7441,6 +8119,9 @@ void pushFeederLog(String action, String type, String status,
   // recovery record, but do not require NVS when filesystem storage is ready.
   if (feederWritingIntent) {
     if (!storePendingLocalFeedLog(feederEventTank, feederEventKey, serialized)) {
+      recoverStaleLocalFeedMarker(feederEventKey);
+    }
+    if (!storePendingLocalFeedLog(feederEventTank, feederEventKey, serialized)) {
       if (!queueFeederLogEnvelope(feederEventKey, serialized, true)) {
         Serial.println("[FEEDER LOG] Could not save recovery marker to NVS, SD, or LittleFS");
         return;
@@ -7451,7 +8132,7 @@ void pushFeederLog(String action, String type, String status,
     }
     const bool firebaseOnline = WiFi.status() == WL_CONNECTED &&
         firebaseReady && !cloudOutage;
-    if (!firebaseOnline && (sdMounted || littlefsMounted)) {
+    if (!firebaseOnline && (sdMounted || littlefsWritable)) {
       if (queueFeederLogEnvelope(feederEventKey, serialized, true)) {
         Serial.printf("[FEEDER LOG] Offline intent %s also journaled locally\n",
                       feederEventKey.c_str());

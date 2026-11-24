@@ -35,7 +35,8 @@
  * Firestore ingestion paths (written by ESP32):
  *  tanks/{tankId}/sensor_readings/latest    -> latest averaged payload every 10 seconds
  *  tanks/{tankId}/sensor_readings_history/... -> current-assignment history directly
- *  sensorIngestion/current/history/{docId}  -> buffered/unassigned history fallback
+ *  tanks/{tankId}/sensor_readings_history/{ManilaDate}/entries/{docId}
+ *                                         -> 10-minute history documents
  *
  * Firestore Rules validate current hardware assignment for direct writes.
  * Cloud Functions still route buffered history and legacy ingestion safely.
@@ -289,6 +290,7 @@ void migrateFeederLogsToSD();
 bool sdMounted = false;
 #define SD_BUFFER_PATH "/craycare/history.jsonl"
 #define SD_BUFFER_TMP "/craycare/history.tmp"
+static bool recoverBufferCompaction(fs::FS& fs, const char* path, const char* tempPath);
 
 // Active write backend: SD card when present, otherwise LittleFS.
 static inline fs::FS& bufFS() { return sdMounted ? (fs::FS&)SD : (fs::FS&)LittleFS; }
@@ -312,28 +314,35 @@ static bool ensureFeederLogDirectory() {
 }
 
 void initOfflineBuffer() {
-  if (!LittleFS.begin(true)) {           // formatOnFail on the spiffs partition
-    Serial.println("[BUF] LittleFS mount FAILED — LittleFS buffering disabled");
-    littlefsMounted = false;
-  } else {
-    littlefsMounted = true;
-    if (!LittleFS.exists("/buf") && !LittleFS.mkdir("/buf")) {
-      Serial.println("[BUF] Could not create /buf on LittleFS");
+  if (!LittleFS.begin(false)) {
+    Serial.println("[BUF] LittleFS mount failed — formatting uninitialized data partition...");
+    if (LittleFS.begin(true)) {
+      Serial.println("[BUF] LittleFS formatted and mounted successfully");
+      littlefsMounted = true;
+    } else {
+      Serial.println("[BUF] LittleFS format/mount failed; LittleFS buffering disabled");
       littlefsMounted = false;
     }
-    // Create the append target up front. Some ESP32 VFS/LittleFS builds fail
-    // FILE_APPEND on a missing file and emit "no permits for creation".
-    if (littlefsMounted && !LittleFS.exists(BUFFER_PATH)) {
+  } else {
+    littlefsMounted = true;
+  }
+
+  if (littlefsMounted) {
+    if (!LittleFS.exists("/buf") && !LittleFS.mkdir("/buf")) {
+      Serial.println("[BUF] Could not create /buf on LittleFS");
+    }
+    if (!LittleFS.exists(BUFFER_PATH)) {
       File emptyBuffer = LittleFS.open(BUFFER_PATH, "w");
       if (emptyBuffer) {
         emptyBuffer.close();
       } else {
         Serial.println("[BUF] Could not initialize LittleFS history buffer");
-        littlefsMounted = false;
       }
     }
   }
   initSDCard();  // optional — LittleFS remains the fallback when no card is present
+  if (sdMounted) recoverBufferCompaction(SD, SD_BUFFER_PATH, SD_BUFFER_TMP);
+  if (littlefsMounted) recoverBufferCompaction(LittleFS, BUFFER_PATH, "/buf/history.tmp");
   Serial.printf("[BUF] backend=%s buffered=%u\n",
                 sdMounted ? "SD" : "LittleFS", (unsigned)countBufferedEntries());
 }
@@ -344,7 +353,7 @@ void initSDCard() {
   sdMounted = false;
   SPI.begin(SD_SPI_SCK_PIN, SD_SPI_MISO_PIN, SD_SPI_MOSI_PIN, SD_SPI_CS_PIN);
   if (!SD.begin(SD_SPI_CS_PIN)) {
-    Serial.println("[BUF] No SD card — using LittleFS buffer");
+    Serial.println("[BUF] No SD card detected — using LittleFS buffer");
     return;
   }
   if (SD.cardType() == CARD_NONE) {
@@ -352,7 +361,21 @@ void initSDCard() {
     SD.end();
     return;
   }
-  SD.mkdir("/craycare");
+  // Validate that the SD card is actually writable and formatted as FAT32
+  if (!SD.exists("/craycare") && !SD.mkdir("/craycare")) {
+    Serial.println("[BUF] SD /craycare creation failed (check FAT32 format) — using LittleFS");
+    SD.end();
+    return;
+  }
+  File probe = SD.open("/craycare/.probe", "w");
+  if (!probe) {
+    Serial.println("[BUF] SD write test failed (check write-protect/FAT32) — using LittleFS");
+    SD.end();
+    return;
+  }
+  probe.close();
+  SD.remove("/craycare/.probe");
+
   sdMounted = true;
   if (!ensureFeederLogDirectory()) {
     feederLogsReady = false;
@@ -491,6 +514,7 @@ size_t countBufferedEntries() {
   return n;
 }
 
+String firestoreTimestampString(time_t seconds);
 bool bufferAppend(const String& jsonLine, long long capturedAtMs = 0) {
   if (jsonLine.length() < 10) return false;
   fs::FS& fs = bufFS();
@@ -502,15 +526,28 @@ bool bufferAppend(const String& jsonLine, long long capturedAtMs = 0) {
   }
   File f = fs.open(bufPath(), FILE_APPEND);
   if (!f) return false;
-  // Keep the deterministic history key beside the JSON in the device-local
-  // queue. This prefix is stripped before upload, so it is never a Firestore
-  // field. Older buffered rows without the prefix remain supported below.
+  // Keep capture time and the Firestore RFC3339 timestamp beside the exact
+  // Firestore payload. The date is human-readable on SD, while the payload
+  // remains unchanged for upload. Legacy @<millis>\t<json> rows still work.
   String queuedLine = jsonLine;
   if (capturedAtMs > 0) {
+    String recordedAt;
+    FirebaseJson payload;
+    FirebaseJsonData field;
+    if (payload.setJsonData(jsonLine) &&
+        payload.get(field, "fields/recorded_at/timestampValue")) {
+      recordedAt = field.stringValue;
+    }
+    if (recordedAt.isEmpty() && capturedAtMs >= 1577836800000LL) {
+      recordedAt = firestoreTimestampString(
+          static_cast<time_t>(capturedAtMs / 1000LL));
+    }
     char prefix[32];
     snprintf(prefix, sizeof(prefix), "@%llu\t",
              static_cast<unsigned long long>(capturedAtMs));
-    queuedLine = String(prefix) + jsonLine;
+    queuedLine = String(prefix);
+    if (!recordedAt.isEmpty()) queuedLine += recordedAt + "\t";
+    queuedLine += jsonLine;
   }
   const size_t previousSize = f.size();
   const size_t written = f.println(queuedLine);
@@ -521,11 +558,34 @@ bool bufferAppend(const String& jsonLine, long long capturedAtMs = 0) {
   return writeOk;
 }
 
+static bool bufferContainsCaptureIn(fs::FS& fs, const char* path,
+                                    long long capturedAtMs) {
+  if (capturedAtMs <= 0 || !fs.exists(path)) return false;
+  File f = fs.open(path, "r");
+  if (!f) return false;
+  char prefix[32];
+  snprintf(prefix, sizeof(prefix), "@%llu\t",
+           static_cast<unsigned long long>(capturedAtMs));
+  bool found = false;
+  while (f.available()) {
+    String line = f.readStringUntil('\n');
+    if (line.startsWith(prefix)) { found = true; break; }
+  }
+  f.close();
+  return found;
+}
+
+static bool bufferContainsCapture(long long capturedAtMs) {
+  return (sdMounted && bufferContainsCaptureIn(SD, SD_BUFFER_PATH, capturedAtMs)) ||
+         (littlefsMounted && bufferContainsCaptureIn(LittleFS, BUFFER_PATH, capturedAtMs));
+}
+
 // Drop exactly the first valid line while preserving the entire backlog.
 // SD drains first (it holds the migrated oldest entries); LittleFS follows.
 static bool dropFirstIn(fs::FS& fs, const char* path, const char* tempPath,
                         size_t entriesToDrop) {
   if (entriesToDrop == 0) return true;
+  recoverBufferCompaction(fs, path, tempPath);
   if (!fs.exists(path)) return false;
   File src = fs.open(path, "r");
   if (!src) return false;
@@ -533,18 +593,39 @@ static bool dropFirstIn(fs::FS& fs, const char* path, const char* tempPath,
   if (!dst) { src.close(); return false; }
 
   size_t dropped = 0;
+  bool writeFailed = false;
   while (src.available()) {
     String line = src.readStringUntil('\n');
     line.trim();
     if (line.length() <= 10) continue;
     if (dropped < entriesToDrop) { dropped++; continue; }
-    dst.println(line);
+    if (dst.println(line) < line.length() + 1) writeFailed = true;
   }
   src.close();
   dst.close();
-  if (dropped != entriesToDrop) { fs.remove(tempPath); return false; }
-  fs.remove(path);
-  return fs.rename(tempPath, path);
+  if (dropped != entriesToDrop || writeFailed) { fs.remove(tempPath); return false; }
+  const String backupPath = String(tempPath) + ".bak";
+  if (fs.exists(backupPath)) fs.remove(backupPath);
+  if (!fs.rename(path, backupPath)) { fs.remove(tempPath); return false; }
+  if (!fs.rename(tempPath, path)) {
+    fs.rename(backupPath, path);
+    fs.remove(tempPath);
+    return false;
+  }
+  fs.remove(backupPath);
+  return true;
+}
+
+static bool recoverBufferCompaction(fs::FS& fs, const char* path,
+                                    const char* tempPath) {
+  const String backupPath = String(tempPath) + ".bak";
+  if (!fs.exists(path) && fs.exists(backupPath)) {
+    if (!fs.rename(backupPath, path)) return false;
+  } else if (fs.exists(path) && fs.exists(backupPath)) {
+    fs.remove(backupPath);
+  }
+  if (fs.exists(tempPath)) fs.remove(tempPath);
+  return fs.exists(path) || !fs.exists(backupPath);
 }
 
 bool bufferDropFirst(size_t entriesToDrop, bool fromSd) {
@@ -590,57 +671,136 @@ size_t bufferReadAll(String* lines, size_t maxLines, bool* fromSd = nullptr) {
   return n;
 }
 
-// Upload one queued row. The deterministic Firestore document ID makes a
-// create conflict (HTTP 409) proof that a previous attempt already succeeded.
+// Upload one queued row to the same canonical Manila-day path as main.cpp.
+// A deterministic document ID makes retries idempotent after resets.
+String getHardwareId();
+String firestoreTimestampString(time_t seconds);
 static bool uploadBufferedEntry(const String& queuedLine) {
-  // Deterministic doc ID from local queue metadata. The metadata is not part
-  // of the Firestore payload. Old buffer rows used captured_at_ms in their
-  // payload, so retain that parser for rows queued by previous firmware.
   long long capMs = 0;
+  String queuedRecordedAt;
   String payloadLine = queuedLine;
   int separator = payloadLine.indexOf('\t');
   if (payloadLine.startsWith("@") && separator > 1) {
     capMs = atoll(payloadLine.substring(1, separator).c_str());
     payloadLine = payloadLine.substring(separator + 1);
+    const int metadataEnd = payloadLine.indexOf('\t');
+    if (metadataEnd > 0) {
+      const String metadata = payloadLine.substring(0, metadataEnd);
+      if (metadata.startsWith("20") && metadata.indexOf('T') > 0 &&
+          metadata.endsWith("Z")) {
+        queuedRecordedAt = metadata;
+        payloadLine = payloadLine.substring(metadataEnd + 1);
+      }
+    }
   }
-  int idx = payloadLine.indexOf("\"captured_at_ms\"");
-  if (idx >= 0) {
-    int st = payloadLine.indexOf("\"integerValue\":\"", idx);
+  const int legacyCaptureIndex = payloadLine.indexOf("\"captured_at_ms\"");
+  if (legacyCaptureIndex >= 0) {
+    const int st = payloadLine.indexOf("\"integerValue\":\"", legacyCaptureIndex);
     if (st >= 0) {
-      st += 17;  // length of "\"integerValue\":\"" (17 chars)
-      int en = payloadLine.indexOf('"', st);
-      if (en > st && capMs <= 0) capMs = atoll(payloadLine.substring(st, en).c_str());
+      const int valueStart = st + 17;
+      const int valueEnd = payloadLine.indexOf('"', valueStart);
+      if (valueEnd > valueStart && capMs <= 0) {
+        capMs = atoll(payloadLine.substring(valueStart, valueEnd).c_str());
+      }
     }
   }
-  // Previous firmware queued both timestamps. When recorded_at is present,
-  // remove the redundant field before staging the old payload. Truly legacy
-  // rows without recorded_at keep their only timestamp for the router's
-  // compatibility fallback.
-  if (idx >= 0 && payloadLine.indexOf("\"recorded_at\"") >= 0) {
-    FirebaseJson legacyPayload;
-    if (legacyPayload.setJsonData(payloadLine) &&
-        legacyPayload.remove("fields/captured_at_ms")) {
-      payloadLine = legacyPayload.raw();
+  FirebaseJson payload;
+  if (!payload.setJsonData(payloadLine)) {
+    Serial.println("[BUF] Invalid queued Firestore JSON — retaining entry");
+    return false;
+  }
+
+  FirebaseJsonData field;
+  String recordedAtText;
+  long long recordedAtMs = 0;
+  if (payload.get(field, "fields/recorded_at/timestampValue")) {
+    recordedAtText = field.stringValue;
+    recordedAtMs = firestoreTimestampMillis(recordedAtText);
+  } else if (!queuedRecordedAt.isEmpty()) {
+    recordedAtText = queuedRecordedAt;
+    recordedAtMs = firestoreTimestampMillis(recordedAtText);
+    if (recordedAtMs > 0) payload.set("fields/recorded_at/timestampValue", recordedAtText);
+  } else if (capMs >= 1577836800000LL) {
+    recordedAtText = firestoreTimestampString(static_cast<time_t>(capMs / 1000LL));
+    if (!recordedAtText.isEmpty()) {
+      payload.set("fields/recorded_at/timestampValue", recordedAtText);
+      recordedAtMs = capMs;
     }
   }
+  const long long capturedAtMs = capMs >= 1577836800000LL ? capMs : recordedAtMs;
+  if (capturedAtMs < 1577836800000LL || recordedAtMs < 1577836800000LL ||
+      recordedAtText.isEmpty()) {
+    Serial.println("[BUF] Missing valid capture time — retaining entry");
+    return false;
+  }
+
+  String sourceTankId;
+  String sourceOwnerUid;
+  long long sourceAssignmentAtMs = 0;
+  if (payload.get(field, "fields/source_tank_id/stringValue")) sourceTankId = field.stringValue;
+  if (payload.get(field, "fields/source_owner_uid/stringValue")) sourceOwnerUid = field.stringValue;
+  if (payload.get(field, "fields/source_assignment_at_ms/integerValue")) {
+    sourceAssignmentAtMs = atoll(field.stringValue.c_str());
+  }
+  if ((sourceTankId.length() > 0 && sourceTankId != currentTankId) ||
+      (sourceOwnerUid.length() > 0 && sourceOwnerUid != currentOwnerUid) ||
+      (sourceAssignmentAtMs > 0 && sourceAssignmentAtMs != currentAssignmentAtMs)) {
+    Serial.println("[BUF] Queued assignment differs — retaining entry safely");
+    return false;
+  }
+  if (sourceTankId.isEmpty() || sourceOwnerUid.isEmpty() || sourceAssignmentAtMs <= 0) {
+    String queuedHardwareId;
+    if (payload.get(field, "fields/hardwareId/stringValue")) queuedHardwareId = field.stringValue;
+    if (queuedHardwareId.isEmpty() || queuedHardwareId != getHardwareId() ||
+        !hasCurrentTankAssignment() || capturedAtMs < currentAssignmentAtMs - 1000) {
+      Serial.println("[BUF] Missing/old assignment provenance — retaining entry safely");
+      return false;
+    }
+    sourceTankId = currentTankId;
+    sourceOwnerUid = currentOwnerUid;
+    sourceAssignmentAtMs = currentAssignmentAtMs;
+    payload.set("fields/source_tank_id/stringValue", sourceTankId);
+    payload.set("fields/source_owner_uid/stringValue", sourceOwnerUid);
+    payload.set("fields/source_assignment_at_ms/integerValue", String(sourceAssignmentAtMs));
+  }
+  if (!hasCurrentTankAssignment() || sourceTankId != currentTankId ||
+      sourceOwnerUid != currentOwnerUid || sourceAssignmentAtMs != currentAssignmentAtMs) {
+    Serial.println("[BUF] Assignment changed — retaining entry instead of misrouting it");
+    return false;
+  }
+
+  payload.remove("fields/captured_at_ms");
+  payloadLine = payload.raw();
   char docIdBuffer[32];
   snprintf(docIdBuffer, sizeof(docIdBuffer), "r_%llu",
-           static_cast<unsigned long long>(capMs > 0 ? capMs : millis()));
-  String docId(docIdBuffer);
-  String docPath = String("sensorIngestion/current/history/") + docId;
-
-  // 7-arg form (collection, docId, content, mask) avoids the ambiguous
-  // 6-arg overload (documentPath+content vs collectionId+documentId).
+           static_cast<unsigned long long>(capturedAtMs));
+  const String docId(docIdBuffer);
+  const time_t capturedAt = static_cast<time_t>(capturedAtMs / 1000LL);
+  const time_t manilaEpoch = capturedAt + 8 * 60 * 60;
+  struct tm manilaTm;
+  char dateKey[11] = {0};
+  if (gmtime_r(&manilaEpoch, &manilaTm) == nullptr ||
+      strftime(dateKey, sizeof(dateKey), "%Y-%m-%d", &manilaTm) == 0) {
+    Serial.println("[BUF] Could not resolve capture date — retaining entry");
+    return false;
+  }
+  const String collectionPath = "tanks/" + sourceTankId +
+      "/sensor_readings_history/" + dateKey + "/entries";
+  const String documentPath = collectionPath + "/" + docId;
   if (Firebase.Firestore.createDocument(&fbdo, FIREBASE_PROJECT_ID, "(default)",
-                                        "sensorIngestion/current/history",
-                                        docId.c_str(), payloadLine.c_str(), "")) {
-    Serial.printf("[BUF] Flushed entry -> %s\n", docPath.c_str());
+      collectionPath.c_str(), docId.c_str(), payloadLine.c_str(), "")) {
+    Serial.printf("[BUF] Flushed directly -> %s\n", documentPath.c_str());
     reportCloudResult(true);
     return true;
   }
-  if (fbdo.httpCode() == 409) {
-    Serial.printf("[BUF] Already uploaded -> %s\n", docPath.c_str());
+  if (fbdo.httpCode() == 409 && firestoreGetDoc(documentPath.c_str())) {
+    Serial.printf("[BUF] Already saved -> %s\n", documentPath.c_str());
     reportCloudResult(true);
+    return true;
+  }
+  if (fbdo.httpCode() == 403 || fbdo.httpCode() == 400) {
+    Serial.printf("[BUF] Discarding stale/unauthorized entry (%d: %s) -> %s\n",
+                  fbdo.httpCode(), fbdo.errorReason().c_str(), documentPath.c_str());
     return true;
   }
   reportCloudResult(false);
@@ -867,11 +1027,13 @@ int gateAngleNow = 0;
 bool gateServoAttached = false;
 
 bool loadRuntimeSettings() {
+  // Boot policy: always request ONLINE after a restart. A missing Wi-Fi link
+  // still leaves networkAvailable=false, so sensing/history buffering/feed
+  // continue locally while the normal reconnect loop retries Wi-Fi. Ignore a
+  // stale OFFLINE mode saved by an earlier manual command; operators can still
+  // force OFFLINE for the current boot with SYSTEM_MODE OFFLINE.
+  systemModeOverride = SYSTEM_MODE_FORCE_ONLINE;
   if (!prefs.begin("runtime", true)) return false;
-  const int savedMode = prefs.isKey("mode")
-      ? prefs.getInt("mode", SYSTEM_MODE_AUTO) : SYSTEM_MODE_AUTO;
-  systemModeOverride = savedMode >= SYSTEM_MODE_AUTO && savedMode <= SYSTEM_MODE_FORCE_ONLINE
-      ? (SystemModeOverride)savedMode : SYSTEM_MODE_AUTO;
   const uint32_t savedDwell = prefs.isKey("gateDwell")
       ? prefs.getUInt("gateDwell", GATE_CLOSE_DWELL_MS_DEFAULT)
       : GATE_CLOSE_DWELL_MS_DEFAULT;
@@ -1002,11 +1164,17 @@ unsigned long blowerPostRunStartedMs = 0;
 
 // ============================================================
 //  CALIBRATED TURBIDITY THRESHOLDS
-//  Two-point field calibration: clear water voltage must exceed dirty voltage.
-//  No independent air/no-water classification is used in this mode.
+//  Active map is either 0/500 NTU (2-point) or 0/500/1000 NTU (3-point).
 // ============================================================
 float turbidityVClear = 1.50;          // Voltage for clear water (0 NTU)
-float turbidityVDirty = 1.40;          // Voltage for very dirty water (500 NTU)
+float turbidityVDirty = 1.40;          // Voltage for 500 NTU
+float turbidityV1000 = -1.0f;          // Voltage for 1000 NTU
+uint8_t turbidityCalMode = 2;
+uint8_t turbidityPendingMode = 0;
+uint8_t turbidityPendingMask = 0;
+float turbidityPendingV0 = -1.0f;
+float turbidityPendingV500 = -1.0f;
+float turbidityPendingV1000 = -1.0f;
 
 float tempCriticalLow = 24.0;
 float tempCriticalHigh = 30.0;
@@ -1063,6 +1231,7 @@ float waterLevelCmMax = 23.0;
 #define CAL_PH_STABLE_SPREAD_V 0.010f
 #define CAL_DO_STABLE_SPREAD_V 0.010f
 #define CAL_TURB_STABLE_SPREAD_V 0.010f
+#define TURB_CAL_MIN_POINT_SPAN_V 0.020f
 #define CAL_STABLE_MAX_BLOCKS 3200  // >60 s at the minimum 20 ms stream interval
 #define CAL_CAPTURE_MATCH_V 0.010f
 #define SENSOR_FILTER_WINDOW 5
@@ -1216,6 +1385,17 @@ PersistedHistoryState persistedHistoryState{};
 bool historyWindowRecovered = false;
 unsigned long lastHistoryCheckpointMs = 0;
 
+struct HistoryCheckpointFile {
+  uint32_t magic;
+  uint32_t version;
+  uint32_t sequence;
+  int64_t savedAtMs;
+  PersistedHistoryState state;
+  uint32_t checksum;
+};
+constexpr uint32_t HISTORY_FILE_MAGIC = 0x43524648;
+constexpr uint32_t HISTORY_FILE_VERSION = 1;
+
 uint32_t historyStateChecksum(const PersistedHistoryState& state) {
   const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&state);
   uint32_t hash = 2166136261UL;
@@ -1225,8 +1405,118 @@ uint32_t historyStateChecksum(const PersistedHistoryState& state) {
   return hash;
 }
 
+static int64_t historyCheckpointNowMs() {
+  time_t now = 0;
+  time(&now);
+  return now >= 1577836800 ? static_cast<int64_t>(now) * 1000LL + millis() % 1000UL
+                           : static_cast<int64_t>(millis());
+}
+
+static uint32_t historyFileChecksum(const HistoryCheckpointFile& record) {
+  const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&record);
+  uint32_t hash = 2166136261UL;
+  for (size_t i = 0; i < offsetof(HistoryCheckpointFile, checksum); ++i) {
+    hash = (hash ^ bytes[i]) * 16777619UL;
+  }
+  return hash;
+}
+
+static bool readHistoryCheckpointFile(fs::FS& fs, const char* path,
+                                     HistoryCheckpointFile& record) {
+  if (!fs.exists(path)) return false;
+  File f = fs.open(path, "r");
+  if (!f) return false;
+  const bool readOk = f.size() == sizeof(record) &&
+      f.read(reinterpret_cast<uint8_t*>(&record), sizeof(record)) == sizeof(record);
+  f.close();
+  return readOk && record.magic == HISTORY_FILE_MAGIC &&
+      record.version == HISTORY_FILE_VERSION &&
+      record.state.magic == HISTORY_STATE_MAGIC &&
+      record.state.version == HISTORY_STATE_VERSION &&
+      record.state.checksum == historyStateChecksum(record.state) &&
+      record.checksum == historyFileChecksum(record);
+}
+
+static bool writeHistoryCheckpointFilesIn(fs::FS& fs, const char* pathA,
+                                          const char* pathB, const char* tmpA,
+                                          const char* tmpB,
+                                          const PersistedHistoryState& state) {
+  HistoryCheckpointFile a{}, b{};
+  const bool validA = readHistoryCheckpointFile(fs, pathA, a);
+  const bool validB = readHistoryCheckpointFile(fs, pathB, b);
+  uint32_t latest = 0;
+  if (validA && (!validB || static_cast<int32_t>(a.sequence - b.sequence) > 0)) latest = a.sequence;
+  else if (validB) latest = b.sequence;
+  const uint32_t next = latest + 1;
+  const bool writeA = (next & 1U) != 0;
+  const char* target = writeA ? pathA : pathB;
+  const char* temp = writeA ? tmpA : tmpB;
+  HistoryCheckpointFile record{};
+  record.magic = HISTORY_FILE_MAGIC;
+  record.version = HISTORY_FILE_VERSION;
+  record.sequence = next;
+  record.savedAtMs = historyCheckpointNowMs();
+  record.state = state;
+  record.checksum = historyFileChecksum(record);
+  if (fs.exists(temp)) fs.remove(temp);
+  File out = fs.open(temp, "w");
+  if (!out) return false;
+  const size_t written = out.write(reinterpret_cast<const uint8_t*>(&record), sizeof(record));
+  out.flush();
+  const bool writeOk = written == sizeof(record) && out.size() == sizeof(record);
+  out.close();
+  if (!writeOk) { fs.remove(temp); return false; }
+  HistoryCheckpointFile verify{};
+  if (!readHistoryCheckpointFile(fs, temp, verify) || verify.sequence != next) {
+    fs.remove(temp);
+    return false;
+  }
+  if (fs.exists(target) && !fs.remove(target)) { fs.remove(temp); return false; }
+  if (!fs.rename(temp, target)) { fs.remove(temp); return false; }
+  return true;
+}
+
+static bool writeHistoryCheckpointFiles(const PersistedHistoryState& state) {
+  bool saved = false;
+  if (sdMounted) {
+    saved |= writeHistoryCheckpointFilesIn(SD,
+        "/craycare/history_state_a.bin", "/craycare/history_state_b.bin",
+        "/craycare/history_state_a.tmp", "/craycare/history_state_b.tmp", state);
+  }
+  if (littlefsMounted) {
+    saved |= writeHistoryCheckpointFilesIn(LittleFS,
+        "/buf/history_state_a.bin", "/buf/history_state_b.bin",
+        "/buf/history_state_a.tmp", "/buf/history_state_b.tmp", state);
+  }
+  return saved;
+}
+
+static bool loadHistoryCheckpointFiles(PersistedHistoryState& state,
+                                       int64_t& savedAtMs) {
+  bool found = false;
+  HistoryCheckpointFile newest{};
+  auto inspect = [&](fs::FS& fs, const char* pathA, const char* pathB) {
+    HistoryCheckpointFile candidate{};
+    if (readHistoryCheckpointFile(fs, pathA, candidate) &&
+        (!found || candidate.savedAtMs > newest.savedAtMs)) {
+      newest = candidate; found = true;
+    }
+    if (readHistoryCheckpointFile(fs, pathB, candidate) &&
+        (!found || candidate.savedAtMs > newest.savedAtMs)) {
+      newest = candidate; found = true;
+    }
+  };
+  if (sdMounted) inspect(SD, "/craycare/history_state_a.bin", "/craycare/history_state_b.bin");
+  if (littlefsMounted) inspect(LittleFS, "/buf/history_state_a.bin", "/buf/history_state_b.bin");
+  if (!found) return false;
+  state = newest.state;
+  savedAtMs = newest.savedAtMs;
+  return true;
+}
+
 bool writeHistoryState(PersistedHistoryState& state) {
   // Deprecated/Disabled: NVS must not store high-frequency 750-byte history checkpoint blobs.
+  // SD card and LittleFS handle durable history checkpoints.
   (void)state;
   return false;
 }
@@ -1250,6 +1540,18 @@ bool saveHistoryWindowCheckpoint() {
       next.assignmentAtMs = currentAssignmentAtMs;
     }
   }
+  const bool fileSaved = writeHistoryCheckpointFiles(next);
+  if (!fileSaved) {
+    // Filesystems (SD card / LittleFS) unavailable. Do NOT fallback to writing
+    // large 750-byte blobs into NVS every minute, which corrupts NVS and exhausts flash.
+    // In-memory aggregates in RAM will continue untouched.
+    static unsigned long lastFsWarnMs = 0;
+    if (millis() - lastFsWarnMs >= 60000UL) {
+      lastFsWarnMs = millis();
+      Serial.println("[HISTORY] Filesystems unavailable for checkpoint; retaining aggregates in RAM without NVS wear.");
+    }
+    return false;
+  }
   persistedHistoryState = next;
   if (hasCurrentTankAssignment()) historyWindowRecovered = false;
   return true;
@@ -1258,33 +1560,58 @@ bool saveHistoryWindowCheckpoint() {
 void resetWindowAggregates();
 
 bool loadHistoryWindowCheckpoint() {
-  PersistedHistoryState loaded{};
+  PersistedHistoryState nvsState{};
+  int64_t nvsSavedAtMs = 0;
   if (!historyPrefs.begin("histwin", true)) return false;
-  const size_t length = historyPrefs.getBytesLength("state");
-  const size_t read = length == sizeof(loaded)
-      ? historyPrefs.getBytes("state", &loaded, sizeof(loaded)) : 0;
+  const size_t length = historyPrefs.isKey("state")
+      ? historyPrefs.getBytesLength("state") : 0;
+  const size_t read = length == sizeof(nvsState)
+      ? historyPrefs.getBytes("state", &nvsState, sizeof(nvsState)) : 0;
+  nvsSavedAtMs = historyPrefs.isKey("stamp") ? historyPrefs.getLong64("stamp", 0) : 0;
   historyPrefs.end();
-  if (read != sizeof(loaded) || loaded.magic != HISTORY_STATE_MAGIC ||
-      loaded.version != HISTORY_STATE_VERSION ||
-      loaded.checksum != historyStateChecksum(loaded)) {
-    return false;
-  }
+  const bool nvsValid = read == sizeof(nvsState) &&
+      nvsState.magic == HISTORY_STATE_MAGIC &&
+      nvsState.version == HISTORY_STATE_VERSION &&
+      nvsState.checksum == historyStateChecksum(nvsState);
+  PersistedHistoryState fileState{};
+  int64_t fileSavedAtMs = 0;
+  const bool fileValid = loadHistoryCheckpointFiles(fileState, fileSavedAtMs);
+  if (!nvsValid && !fileValid) return false;
+  const bool useFile = fileValid && (!nvsValid || fileSavedAtMs > nvsSavedAtMs);
+  PersistedHistoryState loaded = useFile ? fileState : nvsState;
   persistedHistoryState = loaded;
   nextHistorySlotEndEpoch = static_cast<time_t>(loaded.nextSlotEndEpoch);
   const bool assignmentKnown = hasCurrentTankAssignment();
   const bool sameAssignment = assignmentKnown &&
       currentTankId == loaded.tankId && currentOwnerUid == loaded.ownerUid &&
       currentAssignmentAtMs == loaded.assignmentAtMs;
+  const long long checkpointBoundaryMs = loaded.nextSlotEndEpoch * 1000LL;
+  const bool completedWindowAlreadyQueued = checkpointBoundaryMs > 0 &&
+      bufferContainsCapture(checkpointBoundaryMs);
   if (!assignmentKnown || sameAssignment) {
-    MutexGuard sensorLock(sensorStateMutex);
-    winTempSum = loaded.tempSum; winTempN = loaded.tempN;
-    winTurbSum = loaded.turbSum; winTurbN = loaded.turbN;
-    winDOSum = loaded.doSum; winDON = loaded.doN;
-    winPHSum = loaded.phSum; winPHN = loaded.phN;
-    winWaterLevelSum = loaded.waterLevelSum; winWaterLevelN = loaded.waterLevelN;
-    winFeedLevelSum = loaded.feedLevelSum; winFeedLevelN = loaded.feedLevelN;
+    {
+      MutexGuard sensorLock(sensorStateMutex);
+      if (completedWindowAlreadyQueued) {
+        resetWindowAggregatesUnlocked();
+        nextHistorySlotEndEpoch =
+            (loaded.nextSlotEndEpoch / HISTORY_SLOT_SECONDS + 1) * HISTORY_SLOT_SECONDS;
+        persistedHistoryState.nextSlotEndEpoch = nextHistorySlotEndEpoch;
+      } else {
+        winTempSum = loaded.tempSum; winTempN = loaded.tempN;
+        winTurbSum = loaded.turbSum; winTurbN = loaded.turbN;
+        winDOSum = loaded.doSum; winDON = loaded.doN;
+        winPHSum = loaded.phSum; winPHN = loaded.phN;
+        winWaterLevelSum = loaded.waterLevelSum; winWaterLevelN = loaded.waterLevelN;
+        winFeedLevelSum = loaded.feedLevelSum; winFeedLevelN = loaded.feedLevelN;
+      }
+    }
     historyWindowRecovered = true;
-    Serial.println("[HISTORY] Restored in-progress 10-minute window from NVS");
+    Serial.printf("[HISTORY] Restored active 10-minute checkpoint from %s\n",
+                  useFile ? "filesystem" : "NVS");
+    if (completedWindowAlreadyQueued) {
+      Serial.println("[HISTORY] Queued boundary found; discarded stale pre-reset aggregates to prevent duplicate history");
+      saveHistoryWindowCheckpoint();
+    }
   } else {
     Serial.println("[HISTORY] Discarded checkpoint from a previous tank assignment");
     resetWindowAggregates();
@@ -1305,7 +1632,8 @@ bool clearPendingHistoryCheckpoint() {
 bool queuePendingHistoryIfPossible() {
   if (persistedHistoryState.pendingCapturedAtMs <= 0 ||
       persistedHistoryState.pendingJson[0] == '\0') return true;
-  if (!bufferAppend(String(persistedHistoryState.pendingJson),
+  if (!bufferContainsCapture(persistedHistoryState.pendingCapturedAtMs) &&
+      !bufferAppend(String(persistedHistoryState.pendingJson),
                     persistedHistoryState.pendingCapturedAtMs)) return false;
   if (!clearPendingHistoryCheckpoint()) return false;
   Serial.println("[HISTORY] Recovered pending entry into the offline queue");
@@ -1614,6 +1942,8 @@ bool saveSensorCalibrations() {
   saved &= prefs.putFloat("tankDepth", waterLevelCmMax) == sizeof(float);
   saved &= prefs.putFloat("turbClear", turbidityVClear) == sizeof(float);
   saved &= prefs.putFloat("turbDirty", turbidityVDirty) == sizeof(float);
+  saved &= prefs.putFloat("turbV1000", turbidityV1000) == sizeof(float);
+  saved &= prefs.putInt("turbMode", turbidityCalMode) == sizeof(int32_t);
   saved &= prefs.putFloat("feedEmpty", feedLevelEmptyVoltage) == sizeof(float);
   saved &= prefs.putFloat("feedFull", feedLevelFullVoltage) == sizeof(float);
   saved &= prefs.putFloat("hopEmpty", hopperEmptyCm) == sizeof(float);
@@ -1623,6 +1953,18 @@ bool saveSensorCalibrations() {
   if (gateCloseAngleConfigured)
     saved &= prefs.putInt("gateClose", gateCloseAngle) == sizeof(int32_t);
   saved &= prefs.putInt("gateHold", gateHoldMs) == sizeof(int32_t);
+  prefs.end();
+  return saved;
+}
+
+bool saveTurbidityPendingState() {
+  if (!prefs.begin("sensorcal", false)) return false;
+  bool saved = true;
+  saved &= prefs.putInt("turbPendMode", turbidityPendingMode) == sizeof(int32_t);
+  saved &= prefs.putInt("turbPendMask", turbidityPendingMask) == sizeof(int32_t);
+  saved &= prefs.putFloat("turbPendV0", turbidityPendingV0) == sizeof(float);
+  saved &= prefs.putFloat("turbPendV500", turbidityPendingV500) == sizeof(float);
+  saved &= prefs.putFloat("turbPendV1000", turbidityPendingV1000) == sizeof(float);
   prefs.end();
   return saved;
 }
@@ -1650,6 +1992,16 @@ void loadSensorCalibrations() {
   waterLevelCmMax = prefs.getFloat("tankDepth", waterLevelCmMax);
   turbidityVClear = prefs.getFloat("turbClear", turbidityVClear);
   turbidityVDirty = prefs.getFloat("turbDirty", turbidityVDirty);
+  if (prefs.isKey("turbV1000")) turbidityV1000 = prefs.getFloat("turbV1000", turbidityV1000);
+  const int savedTurbidityMode = prefs.isKey("turbMode") ? prefs.getInt("turbMode", 2) : 2;
+  turbidityCalMode = (savedTurbidityMode == 3) ? 3 : 2;
+  const int savedTurbidityPendingMode = prefs.isKey("turbPendMode") ? prefs.getInt("turbPendMode", 0) : 0;
+  turbidityPendingMode = (savedTurbidityPendingMode == 2 || savedTurbidityPendingMode == 3)
+      ? static_cast<uint8_t>(savedTurbidityPendingMode) : 0;
+  turbidityPendingMask = static_cast<uint8_t>((prefs.isKey("turbPendMask") ? prefs.getInt("turbPendMask", 0) : 0) & 0x07);
+  if (prefs.isKey("turbPendV0")) turbidityPendingV0 = prefs.getFloat("turbPendV0", -1.0f);
+  if (prefs.isKey("turbPendV500")) turbidityPendingV500 = prefs.getFloat("turbPendV500", -1.0f);
+  if (prefs.isKey("turbPendV1000")) turbidityPendingV1000 = prefs.getFloat("turbPendV1000", -1.0f);
   feedLevelEmptyVoltage = prefs.getFloat("feedEmpty", feedLevelEmptyVoltage);
   feedLevelFullVoltage = prefs.getFloat("feedFull", feedLevelFullVoltage);
   hopperEmptyCm = prefs.getFloat("hopEmpty", hopperEmptyCm);
@@ -1725,9 +2077,14 @@ float updatePHFitVoltage(float batchVoltage) {
 }
 
 bool turbidityCalibrationValid() {
-  return isfinite(turbidityVClear) && isfinite(turbidityVDirty) &&
-      turbidityVClear <= 3.25f && turbidityVDirty > 0.0f &&
-      turbidityVClear > turbidityVDirty;
+  if (!isfinite(turbidityVClear) || turbidityVClear <= 0.0f ||
+      turbidityVClear > 3.25f || !isfinite(turbidityVDirty) ||
+      turbidityVDirty <= 0.0f || turbidityVDirty > 3.25f ||
+      turbidityVClear - turbidityVDirty < TURB_CAL_MIN_POINT_SPAN_V) return false;
+  if (turbidityCalMode == 2) return true;
+  return isfinite(turbidityV1000) && turbidityV1000 > 0.0f &&
+      turbidityV1000 <= 3.25f &&
+      turbidityVDirty - turbidityV1000 >= TURB_CAL_MIN_POINT_SPAN_V;
 }
 
 unsigned long calibrationStableWindowMs(uint8_t sensor) {
@@ -1749,11 +2106,8 @@ float calibrationStableSpreadV(uint8_t sensor) {
 }
 
 // ============================================================
-//  TURBIDITY: VOLTAGE -> NTU CONVERSION
-//  Based on calibrated field data:
-//    1.6V =   0 NTU  (clear water)
-//    1.4V = 500 NTU  (dirty)
-//    NTU = (turbidityVClear - voltage) * 2500
+//  TURBIDITY: voltage decreases as turbidity increases on this sensor.
+//  2-point mode interpolates 0-500 NTU; 3-point mode uses two linear segments.
 // ============================================================
 TurbidityResult classifyTurbidity(float v) {
   TurbidityResult r;
@@ -1764,8 +2118,15 @@ TurbidityResult classifyTurbidity(float v) {
     return r;
   }
 
-  r.ntu = (turbidityVClear - v) * 500.0f / (turbidityVClear - turbidityVDirty);
-  r.ntu = constrain(r.ntu, 0.0f, NTU_MAX);
+  if (turbidityCalMode == 3 && v < turbidityVDirty) {
+    r.ntu = 500.0f + (turbidityVDirty - v) * 500.0f /
+        (turbidityVDirty - turbidityV1000);
+  } else {
+    r.ntu = (turbidityVClear - v) * 500.0f /
+        (turbidityVClear - turbidityVDirty);
+  }
+  const float rangeMax = turbidityCalMode == 3 ? NTU_MAX : 500.0f;
+  r.ntu = constrain(r.ntu, 0.0f, rangeMax);
   r.valid = true;
 
   return r;
@@ -2472,115 +2833,79 @@ bool sendLatestToFirestore() {
 // was offline), buffer it; the existing staging route will quarantine it
 // rather than assigning old readings to a new owner.
 void sendHistoryToFirestore(time_t scheduledSlotEnd) {
+  // Recover any legacy NVS-staged entry first. New history is always written
+  // to the durable queue before Firebase so resets cannot lose an upload.
   if (persistedHistoryState.pendingCapturedAtMs > 0) {
-    Serial.println("[HISTORY] Previous entry still pending; retaining current window");
-    return;
+    queuePendingHistoryIfPossible();
   }
-
-  // Persist the completed entry and the cleared next window in one NVS blob
-  // before making a network request. A reset during TLS/Firebase work can then
-  // recover both the pending entry and new readings collected afterward.
   FirebaseJson content;
   // recorded_at is the end of the fixed 10-minute collection window, even
   // when loop scheduling or a slow network makes this write run a little late.
   const time_t capturedAt = scheduledSlotEnd;
   const long long capturedMs = atoll(epochMillisString(capturedAt).c_str());
+  String payload;
   {
     MutexGuard sensorLock(sensorStateMutex);
     buildFirestorePayload(content, true, capturedAt);
-    const String payload = content.raw();
-    if (payload.length() == 0 || payload.length() >= HISTORY_PENDING_JSON_CAP) {
-      Serial.println("[HISTORY] Could not persist entry: payload exceeds local checkpoint capacity");
+    payload = content.raw();
+  }
+  if (payload.isEmpty() || capturedMs < 1577836800000LL ||
+      payload.length() > 4096 || firestoreTimestampString(capturedAt).isEmpty()) {
+    Serial.println("[HISTORY] Invalid payload/date; retaining current window for retry");
+    return;
+  }
+
+  // Write-ahead queue stores the exact Firestore payload plus a readable UTC
+  // capture timestamp. This path works even when the NVS partition is full.
+  if (!bufferAppend(payload, capturedMs)) {
+    // Legacy NVS pending slot is a last-resort fallback if both filesystems
+    // are unavailable. Normal writes must not depend on this large NVS blob.
+    if (payload.length() >= sizeof(persistedHistoryState.pendingJson)) {
+      Serial.println("[HISTORY] Filesystem queue unavailable and payload exceeds NVS fallback capacity");
       return;
     }
     PersistedHistoryState next = persistedHistoryState;
     next.pendingCapturedAtMs = capturedMs;
     strlcpy(next.pendingJson, payload.c_str(), sizeof(next.pendingJson));
-    next.nextSlotEndEpoch = nextHistorySlotEndEpoch;
-    next.tempSum = next.turbSum = next.doSum = next.phSum = 0.0f;
-    next.waterLevelSum = next.feedLevelSum = 0.0f;
-    next.tempN = next.turbN = next.doN = next.phN = 0;
-    next.waterLevelN = next.feedLevelN = 0;
+    {
+      MutexGuard sensorLock(sensorStateMutex);
+      next.nextSlotEndEpoch = nextHistorySlotEndEpoch;
+      next.tempSum = next.turbSum = next.doSum = next.phSum = 0.0f;
+      next.waterLevelSum = next.feedLevelSum = 0.0f;
+      next.tempN = next.turbN = next.doN = next.phN = 0;
+      next.waterLevelN = next.feedLevelN = 0;
+    }
     if (!writeHistoryState(next)) {
-      Serial.println("[HISTORY] NVS checkpoint failed; keeping this window in RAM and skipping upload");
+      Serial.println("[HISTORY] SD/LittleFS and NVS writes failed; window remains in RAM for retry");
       return;
     }
     persistedHistoryState = next;
+    {
+      MutexGuard sensorLock(sensorStateMutex);
+      resetWindowAggregatesUnlocked();
+    }
+    Serial.println("[HISTORY] Saved completed window to legacy NVS recovery slot");
+    return;
+  }
+
+  // The completed window is durable now; reset its accumulators and persist
+  // the next window before attempting Firebase.
+  {
+    MutexGuard sensorLock(sensorStateMutex);
     resetWindowAggregatesUnlocked();
   }
-
-  // No valid tank assignment means local/offline mode. Keep history in the
-  // on-device buffer; do not stage unassigned readings in Firestore.
-  if (!hasCurrentTankAssignment()) {
-    if (bufferAppend(content.raw(), capturedMs)) {
-      Serial.printf("[BUF] No tank assignment — history retained locally (#%u)\n",
-                    (unsigned)countBufferedEntries());
-      clearPendingHistoryCheckpoint();
-    } else {
-      Serial.println("[BUF] No tank assignment; durable NVS history retry remains pending");
-    }
-    return;
+  if (!saveHistoryWindowCheckpoint()) {
+    Serial.println("[HISTORY] Window queued safely, but NVS checkpoint failed");
   }
-
-  // WiFi/Firebase down: buffer the reading for later flush. (Previously we
-  // returned early here and the reading was LOST — the whole point of the
-  // store-and-forward buffer is to survive exactly this case.)
-  if (WiFi.status() != WL_CONNECTED || !ensureFirebaseReady()) {
-    if (bufferAppend(content.raw(), capturedMs)) {
-      Serial.printf("[BUF] Offline — buffered entry #%u\n",
-                    (unsigned)countBufferedEntries());
-      clearPendingHistoryCheckpoint();
-    } else {
-      Serial.println("[BUF] Offline queue unavailable; durable NVS history retry remains pending");
-    }
-    return;
-  }
-
-  if (capturedAt < 1577836800 || firestoreTimestampString(capturedAt).length() == 0) {
-    if (bufferAppend(content.raw(), capturedMs)) {
-      Serial.printf("[BUF] Clock unsynchronized; buffered entry #%u\n",
-                    (unsigned)countBufferedEntries());
-      clearPendingHistoryCheckpoint();
-    }
-    return;
-  }
-
-  const time_t manilaEpoch = capturedAt + 8 * 60 * 60;
-  struct tm manilaTm;
-  char dateKey[11] = {0};
-  char entryId[32];
-  if (gmtime_r(&manilaEpoch, &manilaTm) == nullptr ||
-      strftime(dateKey, sizeof(dateKey), "%Y-%m-%d", &manilaTm) == 0) {
-    if (bufferAppend(content.raw(), capturedMs)) {
-      Serial.printf("[BUF] Could not resolve history date; buffered #%u\n",
-                    (unsigned)countBufferedEntries());
-      clearPendingHistoryCheckpoint();
-    }
-    return;
-  }
-  snprintf(entryId, sizeof(entryId), "r_%llu",
-           static_cast<unsigned long long>(capturedMs));
-  const String collectionPath = "tanks/" + currentTankId +
-      "/sensor_readings_history/" + dateKey + "/entries";
-  const String documentPath = collectionPath + "/" + entryId;
-
-  bool saved = Firebase.Firestore.createDocument(&fbdo, FIREBASE_PROJECT_ID, "(default)",
-      collectionPath.c_str(), entryId, content.raw(), "");
-  // Recover from a lost HTTP response without creating a duplicate history
-  // record or placing it in the offline queue.
-  if (!saved && fbdo.httpCode() == 409 && firestoreGetDoc(documentPath.c_str())) saved = true;
-  reportCloudResult(saved);
-  if (saved) {
-    Serial.println("[FIRESTORE] History saved directly");
+  Serial.printf("[HISTORY] Queued capture %s; entries=%u\n",
+                firestoreTimestampString(capturedAt).c_str(),
+                (unsigned)countBufferedEntries());
+  if (WiFi.status() == WL_CONNECTED && !cloudModeForcedOffline() &&
+      hasCurrentTankAssignment() && ensureFirebaseReady()) {
+    flushBufferedBatch();
   } else {
-    Serial.printf("[FIRESTORE HISTORY ERROR] %s\n", fbdo.errorReason().c_str());
-    if (bufferAppend(content.raw(), capturedMs)) {
-      Serial.printf("[BUF] Buffered entry #%u for validated history routing\n",
-                    (unsigned)countBufferedEntries());
-      clearPendingHistoryCheckpoint();
-    }
+    Serial.println("[BUF] Local queue retained; waiting for Wi-Fi/Firebase/assignment");
   }
-  if (saved) clearPendingHistoryCheckpoint();
 }
 
 // ============================================================
@@ -3053,9 +3378,12 @@ void printCalibrationHelp() {
   Serial.println("phrefit                 Alias for phfit / refit selected mode");
   Serial.println("doread                   Show current DO voltage/value");
   Serial.println("doclear                  Calibrate DO in air-saturated water");
-  Serial.println("turbclear [VOLTS]        Save stable clear-water voltage");
-  Serial.println("turbdirty [VOLTS]        Save stable dirty-water voltage");
-  Serial.println("turbair                  Deprecated; two-point mode does not use air calibration");
+  Serial.println("TURBCAL MODE 2|3         Start fresh 2-point (0/500) or 3-point (0/500/1000) calibration");
+  Serial.println("TURBCAL 0|500|1000 [V]   Capture stable voltage for that certified NTU point");
+  Serial.println("TURBCAL SHOW             Show active and in-progress turbidity calibration");
+  Serial.println("turbclear [VOLTS]        Save stable voltage for 0 NTU endpoint");
+  Serial.println("turbdirty [VOLTS]        Save stable voltage for 500 NTU endpoint");
+  Serial.println("turbair                  Deprecated; calibration uses liquid NTU standards only");
   Serial.println("feedempty                Save voltage with an empty hopper");
   Serial.println("feedfull                 Save voltage with a full hopper");
   Serial.println("hopperempty              Teach ultrasonic empty-hopper echo");
@@ -3129,9 +3457,28 @@ bool isPHCalibrationCommand(const String& cmd) {
 }
 
 bool isSensorCalibrationCommand(const String& cmd) {
-  return isPHCalibrationCommand(cmd) || cmd == "doread" || cmd == "doclear" ||
-      cmd == "turbclear" || cmd.startsWith("turbclear ") ||
-      cmd == "turbdirty" || cmd.startsWith("turbdirty ");
+  String lower = cmd;
+  lower.toLowerCase();
+  return isPHCalibrationCommand(cmd) || lower == "doread" || lower == "doclear" ||
+      lower == "turbclear" || lower.startsWith("turbclear ") ||
+      lower == "turbdirty" || lower.startsWith("turbdirty ") ||
+      lower == "turbcal" || lower.startsWith("turbcal ");
+}
+
+bool isTurbidityCalibrationShow(const String& cmd) {
+  String normalized = cmd;
+  normalized.trim();
+  normalized.toLowerCase();
+  return normalized == "turbcal show";
+}
+
+bool isTurbidityCalibrationCommand(const String& cmd) {
+  String normalized = cmd;
+  normalized.trim();
+  normalized.toLowerCase();
+  return normalized == "turbcal" || normalized.startsWith("turbcal ") ||
+      normalized == "turbclear" || normalized.startsWith("turbclear ") ||
+      normalized == "turbdirty" || normalized.startsWith("turbdirty ");
 }
 
 bool isAllowedDuringCalibration(const String& cmd) {
@@ -3164,10 +3511,14 @@ void printSavedSensorCalibrations() {
                 v4, ref4, v686, v9, ref9, pairName, phFitMode, phFitPointCount,
                 phVoltageSlope, phVoltageIntercept,
                 phReadingOffsetEnabled ? "ON " : "OFF ", phReadingOffset);
-  Serial.printf("[CAL NVM] DO scale=%.5f offset=%.5f | Turb clear=%.4f dirty=%.4f V mapping=%s (2-point)\n",
-                doVoltageScale, doVoltageOffset, turbidityVClear,
-                turbidityVDirty,
-                turbidityCalibrationValid() ? "VALID" : "INVALID/INCOMPLETE");
+  Serial.printf("[CAL NVM] DO scale=%.5f offset=%.5f | Turb mode=%u-point 0NTU=%.4fV 500NTU=%.4fV 1000NTU=%.4fV mapping=%s (max %.0f NTU)\n",
+                doVoltageScale, doVoltageOffset, turbidityCalMode,
+                turbidityVClear, turbidityVDirty, turbidityV1000,
+                turbidityCalibrationValid() ? "VALID" : "INVALID/INCOMPLETE",
+                turbidityCalMode == 3 ? NTU_MAX : 500.0f);
+  Serial.printf("[CAL NVM] Turbidity pending: mode=%u mask=0x%02X V0=%.4f V500=%.4f V1000=%.4f\n",
+                turbidityPendingMode, turbidityPendingMask, turbidityPendingV0,
+                turbidityPendingV500, turbidityPendingV1000);
 }
 
 bool applySavedPHFit(int requestedFitMode = -1) {
@@ -3525,6 +3876,163 @@ bool calibrationVoltageMatchesStable(float measuredVoltage) {
     return false;
   }
   return true;
+}
+
+bool beginTurbidityCalibration(uint8_t mode) {
+  if (mode != 2 && mode != 3) return false;
+  const uint8_t oldMode = turbidityPendingMode;
+  const uint8_t oldMask = turbidityPendingMask;
+  const float oldV0 = turbidityPendingV0;
+  const float oldV500 = turbidityPendingV500;
+  const float oldV1000 = turbidityPendingV1000;
+  turbidityPendingMode = mode;
+  turbidityPendingMask = 0;
+  turbidityPendingV0 = turbidityPendingV500 = turbidityPendingV1000 = -1.0f;
+  if (!saveTurbidityPendingState()) {
+    turbidityPendingMode = oldMode;
+    turbidityPendingMask = oldMask;
+    turbidityPendingV0 = oldV0;
+    turbidityPendingV500 = oldV500;
+    turbidityPendingV1000 = oldV1000;
+    Serial.println("[CAL NVM] Could not start turbidity calibration; previous pending state retained.");
+    return false;
+  }
+  Serial.printf("[CAL] Started fresh %u-point turbidity calibration. Active calibration remains unchanged until all points validate.\n", mode);
+  Serial.println(mode == 2 ? "[CAL] Capture certified 0 NTU and 500 NTU standards." :
+                             "[CAL] Capture certified 0, 500, and 1000 NTU standards.");
+  return true;
+}
+
+void handleTurbidityCalibrationCommand(const String& input) {
+  String command = input;
+  command.trim();
+  String lower = command;
+  lower.toLowerCase();
+
+  if (lower == "turbcal" || lower == "turbcal show") {
+    Serial.printf("[TURBCAL] Active=%u-point 0NTU=%.4fV 500NTU=%.4fV 1000NTU=%.4fV status=%s range=0-%.0f NTU\n",
+                  turbidityCalMode, turbidityVClear, turbidityVDirty,
+                  turbidityV1000, turbidityCalibrationValid() ? "VALID" : "INVALID/INCOMPLETE",
+                  turbidityCalMode == 3 ? NTU_MAX : 500.0f);
+    Serial.printf("[TURBCAL] Pending mode=%u captured=0x%02X V0=%.4fV V500=%.4fV V1000=%.4fV\n",
+                  turbidityPendingMode, turbidityPendingMask, turbidityPendingV0,
+                  turbidityPendingV500, turbidityPendingV1000);
+    return;
+  }
+
+  if (lower.startsWith("turbcal mode ")) {
+    String modeText = lower.substring(13);
+    modeText.trim();
+    const int mode = modeText.toInt();
+    if ((modeText != "2" && modeText != "3") || !beginTurbidityCalibration(mode))
+      Serial.println("Usage: TURBCAL MODE 2 | TURBCAL MODE 3");
+    return;
+  }
+
+  int point = -1;
+  String valueText;
+  if (lower == "turbclear" || lower.startsWith("turbclear ")) {
+    point = 0;
+    if (command.length() > 9) valueText = command.substring(10);
+  } else if (lower == "turbdirty" || lower.startsWith("turbdirty ")) {
+    point = 500;
+    if (command.length() > 9) valueText = command.substring(10);
+  } else if (lower.startsWith("turbcal ")) {
+    String args = command.substring(8);
+    args.trim();
+    const int separator = args.indexOf(' ');
+    String pointText = separator < 0 ? args : args.substring(0, separator);
+    pointText.trim();
+    if (separator >= 0) valueText = args.substring(separator + 1);
+    if (pointText == "0") point = 0;
+    else if (pointText == "500") point = 500;
+    else if (pointText == "1000") point = 1000;
+  }
+  if (point < 0) {
+    Serial.println("Usage: TURBCAL MODE 2|3 | TURBCAL 0|500|1000 [VOLTS] | TURBCAL SHOW");
+    return;
+  }
+
+  if (turbidityPendingMode == 0) {
+    beginTurbidityCalibration(turbidityCalMode == 3 ? 3 : 2);
+    if (turbidityPendingMode == 0) return;
+  }
+  if (point == 1000 && turbidityPendingMode != 3) {
+    Serial.println("[CAL] 1000 NTU is available only after TURBCAL MODE 3.");
+    return;
+  }
+  if (!calibrationCaptureReady(CAL_SENSOR_TURB)) return;
+
+  float voltage = calibrationStableVoltage;
+  valueText.trim();
+  if (valueText.length()) {
+    voltage = valueText.toFloat();
+    if (!calibrationVoltageMatchesStable(voltage)) return;
+  }
+  if (!isfinite(voltage) || voltage <= 0.0f || voltage > 3.25f) {
+    Serial.printf("[CAL] Capture rejected: voltage must be 0 < V <= 3.25, got %.4fV.\n", voltage);
+    return;
+  }
+
+  const uint8_t oldMask = turbidityPendingMask;
+  const float oldV0 = turbidityPendingV0;
+  const float oldV500 = turbidityPendingV500;
+  const float oldV1000 = turbidityPendingV1000;
+  uint8_t bit = 0;
+  if (point == 0) { bit = 0x01; turbidityPendingV0 = voltage; }
+  else if (point == 500) { bit = 0x02; turbidityPendingV500 = voltage; }
+  else { bit = 0x04; turbidityPendingV1000 = voltage; }
+  turbidityPendingMask |= bit;
+  if (!saveTurbidityPendingState()) {
+    turbidityPendingMask = oldMask;
+    turbidityPendingV0 = oldV0;
+    turbidityPendingV500 = oldV500;
+    turbidityPendingV1000 = oldV1000;
+    Serial.println("[CAL NVM] Point not saved; pending calibration was retained as before.");
+    return;
+  }
+  Serial.printf("[CAL NVM] Captured %d NTU = %.4fV (%u/%u points).\n", point,
+                voltage, (turbidityPendingMask & 0x01 ? 1 : 0) +
+                (turbidityPendingMask & 0x02 ? 1 : 0) +
+                (turbidityPendingMask & 0x04 ? 1 : 0), turbidityPendingMode);
+
+  const uint8_t neededMask = turbidityPendingMode == 3 ? 0x07 : 0x03;
+  if ((turbidityPendingMask & neededMask) != neededMask) {
+    Serial.println("[TURBCAL] Pending point saved. Capture remaining points; active mapping is unchanged.");
+    return;
+  }
+  const bool ordered = turbidityPendingV0 - turbidityPendingV500 >= TURB_CAL_MIN_POINT_SPAN_V &&
+      (turbidityPendingMode == 2 ||
+       turbidityPendingV500 - turbidityPendingV1000 >= TURB_CAL_MIN_POINT_SPAN_V);
+  if (!ordered) {
+    Serial.println("[TURBCAL] Set is not valid: expected V(0 NTU) > V(500 NTU) > V(1000 NTU), with at least 20mV between adjacent points. Recapture the incorrect point(s).");
+    return;
+  }
+
+  const float oldClear = turbidityVClear;
+  const float oldDirty = turbidityVDirty;
+  const float old1000 = turbidityV1000;
+  const uint8_t oldMode = turbidityCalMode;
+  turbidityVClear = turbidityPendingV0;
+  turbidityVDirty = turbidityPendingV500;
+  turbidityV1000 = turbidityPendingMode == 3 ? turbidityPendingV1000 : -1.0f;
+  turbidityCalMode = turbidityPendingMode;
+  if (!turbidityCalibrationValid() || !saveSensorCalibrations()) {
+    turbidityVClear = oldClear;
+    turbidityVDirty = oldDirty;
+    turbidityV1000 = old1000;
+    turbidityCalMode = oldMode;
+    Serial.println("[CAL NVM] Complete mapping was not activated/saved; previous active mapping remains. Pending points retained.");
+    return;
+  }
+  turbidityPendingMode = 0;
+  turbidityPendingMask = 0;
+  turbidityPendingV0 = turbidityPendingV500 = turbidityPendingV1000 = -1.0f;
+  if (!saveTurbidityPendingState())
+    Serial.println("[CAL NVM] Active mapping saved; warning: could not clear pending NVS markers.");
+  Serial.printf("[TURBCAL] ACTIVE %u-point map saved: 0NTU=%.4fV, 500NTU=%.4fV, 1000NTU=%.4fV. Output range 0-%.0f NTU.\n",
+                turbidityCalMode, turbidityVClear, turbidityVDirty,
+                turbidityV1000, turbidityCalMode == 3 ? NTU_MAX : 500.0f);
 }
 
 float analogVoltageForCalibration(uint8_t sensor) {
@@ -3969,10 +4477,15 @@ void loop() {
         Serial.println("[CAL] Command blocked while calibrating; use CALMODE OFF to resume normal commands.");
         cmd = "";
       } else if (!calibrationMode && isSensorCalibrationCommand(cmd) &&
-                 !(rawStreamEnabled && isPHCalibrationCommand(cmd))) {
+                 !(rawStreamEnabled && isPHCalibrationCommand(cmd)) &&
+                 !isTurbidityCalibrationShow(cmd)) {
         Serial.println("[CAL] Enter CALMODE ON first so Firebase/Wi-Fi are paused during calibration.");
         cmd = "";
       }
+    }
+    if (isTurbidityCalibrationCommand(cmd)) {
+      handleTurbidityCalibrationCommand(cmd);
+      cmd = "";
     }
     if (cmd == "HELP" || cmd == "help" || cmd == "?") {
       printSerialHelp();
@@ -4016,10 +4529,10 @@ void loop() {
             systemCloudModeInitialized = false;
             if (cloudModeForcedOffline()) firebaseReady = false;
             updateSystemCloudMode();
-            Serial.printf("[SYSTEM] Mode saved: %s. %s\n", systemModeName(),
+            Serial.printf("[SYSTEM] Mode saved: %s for this boot. %s\n", systemModeName(),
                 cloudModeForcedOffline()
-                    ? "Firebase operations paused; local sensing/feed and buffers continue."
-                    : "Cloud operations enabled when Wi-Fi, Firebase, and a valid tank assignment are available.");
+                    ? "Firebase operations paused; local sensing/feed and buffers continue. Restart requests ONLINE."
+                    : "Cloud operations enabled when Wi-Fi, Firebase, and a valid tank assignment are available; restart requests ONLINE.");
           } else {
             systemModeOverride = previousMode;
             Serial.println("[SYSTEM] Could not save mode in NVS; previous mode kept.");
