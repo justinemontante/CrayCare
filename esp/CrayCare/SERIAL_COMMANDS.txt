@@ -364,11 +364,14 @@ SENSOR CALIBRATION
     applies to displayed, alerted, Firebase, and history DO readings; it does
     not change the raw voltage or the DO scale calibration. CALSHOW reports it.
 
-  doclear
+  doclear [force]
     In CALMODE with CALSTREAM DO stable (30 s within 10 mV), calibrates at the
     documented 100% saturation reference using the stable-window voltage and
     refreshed water temperature. Prepare the probe/reference using the exact
     procedure for your DO module.
+    Use `doclear force` (or `doclear_force`) to calibrate immediately using the
+    current DO voltage without waiting for the 30-second stability window (works
+    both in CALMODE ON and in normal mode).
 
   TURBCAL SHOW
     Show the active map and any saved-but-incomplete calibration set. This

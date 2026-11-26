@@ -4236,8 +4236,9 @@ void printCalibrationHelp() {
   Serial.println("dooffset                 Show DO correction status/value");
   Serial.println("dooffset on|off          Activate/deactivate stored DO correction");
   Serial.println("dooffset <value>         Set correction in mg/L (-15.00..15.00)");
+  Serial.println("tempoffset <value>       Set Temp offset in C (-20.00..20.00)");
   Serial.println("doread                   Show current DO voltage/value");
-  Serial.println("doclear                  Calibrate DO in air-saturated water");
+  Serial.println("doclear [force]          Calibrate DO in air-saturated water (use force to skip wait)");
   Serial.println("TURBCAL MODE 2|3         Start fresh 2-point (0/500) or 3-point (0/500/1000) calibration");
   Serial.println("TURBCAL 0|500|1000 [V]   Capture stable voltage for that certified NTU point");
   Serial.println("TURBCAL SHOW             Show active and in-progress turbidity calibration");
@@ -4319,7 +4320,8 @@ bool isPHCalibrationCommand(const String& cmd) {
 bool isSensorCalibrationCommand(const String& cmd) {
   String lower = cmd;
   lower.toLowerCase();
-  return isPHCalibrationCommand(cmd) || lower == "doread" || lower == "doclear" ||
+  return isPHCalibrationCommand(cmd) || lower == "doread" ||
+      lower == "doclear" || lower == "doclear force" || lower == "doclear_force" ||
       lower == "turbclear" || lower.startsWith("turbclear ") ||
       lower == "turbdirty" || lower.startsWith("turbdirty ") ||
       lower == "turbcal" || lower.startsWith("turbcal ");
@@ -4675,8 +4677,33 @@ bool handleCalibrationControlCommand(String& cmd) {
 
 bool calibrationCaptureReady(uint8_t sensor, bool force = false) {
   if (force) {
+    if (sensor == CAL_SENSOR_DO) {
+      if (calibrationMode && calibrationStreamSensor != CAL_SENSOR_DO) {
+        Serial.println("[CAL] Select DO first: CALSTREAM DO");
+        return false;
+      }
+      float capturedVoltage = 0.0f;
+      if (calibrationMode && calibrationBlockCount > 0) {
+        capturedVoltage = calibrationStableVoltage;
+      } else {
+        MutexGuard sensorLock(sensorStateMutex);
+        capturedVoltage = doVoltageSampleCount > 0 ? doFilteredVoltage : readAnalogVoltage(DO_PIN);
+      }
+      if (!isfinite(capturedVoltage) || capturedVoltage <= 0.05f ||
+          capturedVoltage > 3.25f) {
+        Serial.printf("[CAL] Force capture has no valid DO voltage (%.4fV); check probe/ADC.\n", capturedVoltage);
+        return false;
+      }
+      calibrationStableVoltage = capturedVoltage;
+      Serial.printf("[CAL WARNING] FORCE CAPTURE: calibrating DO at %.4fV without waiting for a 30s stable window.\n",
+                    capturedVoltage);
+      if (!calibrationMode) {
+        Serial.println("[CAL WARNING] CALMODE is OFF; Wi-Fi/Firebase remain active.");
+      }
+      return true;
+    }
     if (sensor != CAL_SENSOR_PH) {
-      Serial.println("[CAL] Force capture is currently supported for pH points only.");
+      Serial.println("[CAL] Force capture is currently supported for pH and DO points only.");
       return false;
     }
     if (!calibrationMode && !rawStreamEnabled) {
@@ -6052,30 +6079,33 @@ void loop() {
                       v, oxygen, tempC, calibrationStable ? "YES" : "NO");
       }
     }
-    if (cmd == "doclear") {
-      if (!calibrationCaptureReady(CAL_SENSOR_DO)) return;
-      const float v = calibrationStableVoltage;
-      float tempC;
-      bool tempValid;
-      {
-        MutexGuard sensorLock(sensorStateMutex);
-        readTemperatureSensor();
-        tempC = smoothedTemp;
-        tempValid = tempSensorOK && isfinite(tempC) && tempC > -10.0f && tempC < 60.0f;
-      }
-      if (!tempValid) {
-        Serial.println("[CAL] DO calibration not saved: water temperature sensor is not valid.");
-      } else if (v > 0.05f && v <= 3.25f) {
-        doVoltageScale = saturationDOmgL(tempC) / v;
-        doVoltageOffset = 0.0f;
-        if (saveSensorCalibrations()) {
-          Serial.printf("[CAL NVM] DO saved from stable-window average %.4fV at %.1fC, scale=%.4f\n",
-                        v, tempC, doVoltageScale);
-        } else {
-          Serial.println("[CAL NVM] DO fit could not be saved; check NVS and retry.");
+    if (cmd == "doclear" || cmd == "doclear force" || cmd == "doclear_force") {
+      const bool forceCapture = (cmd != "doclear");
+      if (calibrationCaptureReady(CAL_SENSOR_DO, forceCapture)) {
+        const float v = calibrationStableVoltage;
+        float tempC;
+        bool tempValid;
+        {
+          MutexGuard sensorLock(sensorStateMutex);
+          readTemperatureSensor();
+          tempC = smoothedTemp;
+          tempValid = tempSensorOK && isfinite(tempC) && tempC > -10.0f && tempC < 60.0f;
         }
-      } else if (v <= 0.05f || v > 3.25f) {
-        Serial.printf("[CAL] DO calibration not saved: invalid ADC voltage %.4fV\n", v);
+        if (!tempValid) {
+          Serial.println("[CAL] DO calibration not saved: water temperature sensor is not valid.");
+        } else if (v > 0.05f && v <= 3.25f) {
+          doVoltageScale = saturationDOmgL(tempC) / v;
+          doVoltageOffset = 0.0f;
+          if (saveSensorCalibrations()) {
+            Serial.printf("[CAL NVM] DO saved from %s %.4fV at %.1fC, scale=%.4f\n",
+                          forceCapture ? "FORCED capture" : "stable-window average",
+                          v, tempC, doVoltageScale);
+          } else {
+            Serial.println("[CAL NVM] DO fit could not be saved; check NVS and retry.");
+          }
+        } else if (v <= 0.05f || v > 3.25f) {
+          Serial.printf("[CAL] DO calibration not saved: invalid ADC voltage %.4fV\n", v);
+        }
       }
     }
     // Calibration commands capture the rolling stable-window voltage when no
