@@ -3518,20 +3518,28 @@ void buildHistoryPayloadFromSnapshot(FirebaseJson& json,
 // Path: tanks/{tankId}/sensor_readings/latest (fixed live document).
 // Firestore Rules compare the payload's assignment identity against the
 // current hardware_system/currentOwner document before allowing the write.
-bool sendLatestToFirestore() {
+bool sendLatestToFirestore(time_t capturedAt = 0) {
   if (!hasCurrentTankAssignment()) return false;
   if (!ensureFirebaseReady()) return false;
 
   FirebaseJson content;
-  time_t capturedAt;
-  time(&capturedAt);
+  if (capturedAt <= 0) time(&capturedAt);
   {
     MutexGuard sensorLock(sensorStateMutex);
     buildFirestorePayload(content, false, capturedAt);
   }
   if (capturedAt < 1577836800 || firestoreTimestampString(capturedAt).length() == 0) {
-    Serial.println("[FIRESTORE] Latest skipped: device clock is not synchronized");
-    return false;
+    time_t checkNow;
+    time(&checkNow);
+    if (checkNow < 1577836800 && WiFi.status() == WL_CONNECTED) {
+      Serial.println("[FIRESTORE] Latest warning: clock not synced, refreshing NTP...");
+      initTime();
+      time(&capturedAt);
+    }
+    if (capturedAt < 1577836800 || firestoreTimestampString(capturedAt).length() == 0) {
+      Serial.println("[FIRESTORE] Latest skipped: device clock is not synchronized");
+      return false;
+    }
   }
 
   // Advertise the pending offline backlog so the app can show
@@ -3540,13 +3548,6 @@ bool sendLatestToFirestore() {
               String((unsigned long)countBufferedEntries()));
 
   const String docPath = "tanks/" + currentTankId + "/sensor_readings/latest";
-  // Include every optional sensor field in the mask so omitted values are
-  // removed instead of lingering as apparently fresh values from an older
-  // reading.
-  // Keep captured_at_ms in the update mask solely to delete it from legacy
-  // latest documents. New payloads and rules use recorded_at only.
-  // Keep legacy turbidity_air in the mask so PATCH deletes the old field from
-  // latest documents. Current firmware omits it; missing turbidity means invalid.
   const char* updateMask = "hardwareId,source_tank_id,source_owner_uid,source_assignment_at_ms,captured_at_ms,recorded_at,buffered_entries,temperature,turbidity,turbidity_air,dissolved_oxygen,ph_level,water_level,feed_level";
 
   bool latestOk = Firebase.Firestore.patchDocument(&fbdo, FIREBASE_PROJECT_ID, "(default)",
@@ -3556,9 +3557,6 @@ bool sendLatestToFirestore() {
     latestSendRecoveryPending = false;
     Serial.println("[FIRESTORE] Latest sent");
   } else {
-    // Do not retry immediately. A second TLS operation against an already
-    // wedged session commonly produces mRunUntil/mConnectSSL errors and puts
-    // more pressure on heap. The main loop retries on the next 10-second slot.
     Serial.printf("[FIRESTORE ERROR] code=%d reason=%s | RSSI=%d dBm | heap=%u\n",
                   fbdo.httpCode(), fbdo.errorReason().c_str(), WiFi.RSSI(),
                   (unsigned)ESP.getFreeHeap());
@@ -6446,38 +6444,42 @@ void loop() {
     printRawReading();
   }
 
-  // Align latest-document writes to wall-clock 10-second boundaries (:00,
-  // :10, :20, ...). Sampling continues independently between these writes.
-  // Missed slots while offline or blocked are skipped; no catch-up burst.
+  // ─── STRICT :00, :10, :20, :30, :40, :50 REAL-TIME 10-SECOND PUSH ───
+  // Strictly locked to wall-clock 10-second boundaries (:00, :10, :20, :30, :40, :50).
+  // Guaranteed continuous: never cut off by cloudOutage or skipped on timing jitter.
+  static time_t lastSentSlotSec = 0;
+  static unsigned long lastFallbackSendMs = 0;
   bool latestSendAttemptedThisLoop = false;
   time_t latestSendNow = 0;
   time(&latestSendNow);
+
+  bool isSlotDue = false;
+  time_t targetSlotSec = 0;
+
   if (latestSendNow >= 1577836800) {
-    if (nextFirebaseSendEpoch == 0) {
-      const time_t interval = FIREBASE_SEND_INTERVAL_SECONDS;
-      nextFirebaseSendEpoch =
-          ((latestSendNow + interval - 1) / interval) * interval;
+    targetSlotSec = (latestSendNow / FIREBASE_SEND_INTERVAL_SECONDS) * FIREBASE_SEND_INTERVAL_SECONDS;
+    if (targetSlotSec > lastSentSlotSec) {
+      isSlotDue = true;
     }
-    if (latestSendNow >= nextFirebaseSendEpoch) {
-      if (networkAvailable && hasCurrentTankAssignment() && !cloudOutage) {
-        // Whether it succeeds or fails, wait for the next wall-clock slot.
-        // Immediate retries amplify weak-link TLS failures and can exhaust
-        // the SSL layer.
-        latestSendAttemptedThisLoop = true;
-        lastLatestRecoveryAttemptMs = millis();
-        sendLatestToFirestore();
-        now = millis();
+  } else {
+    // NTP clock not yet synchronized: monotonic 10-second fallback so transmission is never delayed
+    if (now - lastFallbackSendMs >= (unsigned long)FIREBASE_SEND_INTERVAL_SECONDS * 1000UL) {
+      isSlotDue = true;
+      targetSlotSec = 0;
+    }
+  }
+
+  if (isSlotDue) {
+    if (networkAvailable && hasCurrentTankAssignment()) {
+      latestSendAttemptedThisLoop = true;
+      lastLatestRecoveryAttemptMs = millis();
+      lastFallbackSendMs = lastLatestRecoveryAttemptMs;
+      if (targetSlotSec > 0) {
+        lastSentSlotSec = targetSlotSec;
+        nextFirebaseSendEpoch = targetSlotSec + FIREBASE_SEND_INTERVAL_SECONDS;
       }
-      // Recompute after a possible synchronous Firestore call, so a slow
-      // request advances cleanly to the next fixed wall-clock slot (:00, :10, :20...).
-      time(&latestSendNow);
-      if (latestSendNow >= 1577836800) {
-        nextFirebaseSendEpoch =
-            (latestSendNow / FIREBASE_SEND_INTERVAL_SECONDS + 1) *
-            FIREBASE_SEND_INTERVAL_SECONDS;
-      } else {
-        nextFirebaseSendEpoch = 0;
-      }
+      sendLatestToFirestore(targetSlotSec);
+      now = millis();
     }
   }
 
@@ -6589,8 +6591,10 @@ void loop() {
   // Drain sensor history independently from feeder logs. Try up to two oldest
   // rows every 250 ms, then rewrite the local queue only once per batch. The
   // REST request duration and network determine the actual upload rate.
+  // Defer batch flush if 10-second real-time send is imminent to protect cadence.
   if (now - lastBufferedHistoryFlushMs >= BUFFERED_HISTORY_FLUSH_INTERVAL_MS) {
-    if (networkAvailable && hasCurrentTankAssignment() &&
+    const bool latestImminent = (nextFirebaseSendEpoch > 0 && (time(nullptr) >= nextFirebaseSendEpoch - 1));
+    if (!latestImminent && networkAvailable && hasCurrentTankAssignment() &&
         (sdMounted || littlefsWritable) && ensureFirebaseReady()) {
       flushBufferedBatch();
     }

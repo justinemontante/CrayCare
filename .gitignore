@@ -90,3 +90,13 @@ functions/ml/wqad_candidate.joblib
 functions/ml/wqad_fishpond_candidate.joblib
 functions/ml/*_candidate.joblib
 functions/ml/*_evaluation.json
+
+# Local research and document generation files
+*.docx
+build_*.py
+generate_*.py
+extracted_results_*.json
+*mortality_chart*.png
+gastroliths_sample.png
+esp/CrayCare/*mock*.py
+

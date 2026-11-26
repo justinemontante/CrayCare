@@ -5,3 +5,4 @@
 - [WaterQualityAnomalyDetectionResult model](water-quality-assessment-result.md) — canonical Flutter WQAD result contract
 - [Single-device isolation](multi-device-gaps.md) — current one-ESP assignment/authentication assumptions and limits
 - [Firestore index requirement](firestore-index.md) — sensor history index requirements
+- [Commit Guidelines](commit-guidelines.md) — strict exclusions: never commit sensor mocks (pH/turb) or doc/manuscript files
