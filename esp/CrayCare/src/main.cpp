@@ -1076,6 +1076,7 @@ struct FeedSchedule {
   float grams;
   String days;   // day-of-week mask "1111111" (Sunday first, '1'=active)
   unsigned long effectiveEpoch = 0;
+  unsigned long lastAttemptedEpoch = 0;
 };
 
 int feederScheduleCount = 0;
@@ -3046,7 +3047,7 @@ void connectWiFi() {
 }
 
 void initTime() {
-  configTime(8 * 3600, 0, "pool.ntp.org", "time.nist.gov");
+  configTime(8 * 3600, 0, "pool.ntp.org", "time.google.com", "time.nist.gov");
   showLCDBootProgress("Syncing time", 0);
 
   Serial.print("Syncing time");
@@ -7526,6 +7527,14 @@ void syncFeederSchedules() {
           a.effectiveEpoch == b.effectiveEpoch;
     }
     if (unchanged) return; // Avoid rewriting NVS on every poll.
+    for (FeedSchedule& next : synced) {
+      for (const FeedSchedule& prev : feederSchedules) {
+        if (next.key == prev.key) {
+          next.lastAttemptedEpoch = prev.lastAttemptedEpoch;
+          break;
+        }
+      }
+    }
     feederSchedules.swap(synced);
     feederScheduleCount = feederSchedules.size();
   }
@@ -7691,59 +7700,63 @@ void checkScheduledFeed() {
   time_t now;
   time(&now);
   if (now < 1700000000) return;
-  struct tm* timeinfo = localtime(&now);
-  int currentMin = timeinfo->tm_hour * 60 + timeinfo->tm_min;
-  // tm_wday is already Sunday-first: 0=Sunday..6=Saturday.
-  int dayIdx = timeinfo->tm_wday;
+  struct tm timeinfo;
+  localtime_r(&now, &timeinfo);
 
   for (int i = 0; i < feederScheduleCount; i++) {
     FeedSchedule& s = feederSchedules[i];
     if (!s.enabled) continue;
 
-    // Skip if this schedule is not active on today's weekday.
-    if (s.days.length() >= 7 && s.days.charAt(dayIdx) != '1') continue;
+    // Check today and yesterday (for midnight rollover within the 4-min grace window)
+    for (int dayOffset = 0; dayOffset <= 1; dayOffset++) {
+      struct tm schedTm = timeinfo;
+      schedTm.tm_mday -= dayOffset;
+      schedTm.tm_hour = s.hour24;
+      schedTm.tm_min = s.minute;
+      schedTm.tm_sec = 0;
+      time_t schedEpoch = mktime(&schedTm);
+      if (schedEpoch <= 0) continue;
 
-    int schedMin = s.hour24 * 60 + s.minute;
-    // Fire within the same minute (tolerate 0-59s)
-    if (schedMin == currentMin) {
-      unsigned long nowEpoch = (unsigned long)now;
-      const unsigned long scheduledMinuteEpoch = nowEpoch - nowEpoch % 60;
-      const unsigned long currentMinute = nowEpoch / 60;
+      const long diffSec = (long)now - (long)schedEpoch;
+      // 4-minute (240s) catch-up window: ensures schedules fire even if ESP was
+      // busy (TLS retry, Wi-Fi reconnect, NTP sync, or finishing another feed),
+      // well before the app's 5-minute Missed deadline.
+      if (diffSec < 0 || diffSec >= 240) continue;
 
-      // Do not catch up a scheduled occurrence whose minute had already
-      // started before this boot. The next future schedule remains enabled.
-      const bool occurrenceStartedThisBoot = feederBootEpoch > 0 &&
-          scheduledMinuteEpoch > (unsigned long)feederBootEpoch;
-      const bool alreadyRan = currentMinute <= feederLastScheduledMinute;
+      // Skip if this schedule is not active on the schedule's weekday (Sunday-first).
+      const int dayIdx = schedTm.tm_wday;
+      if (s.days.length() >= 7 && s.days.charAt(dayIdx) != '1') continue;
+
+      const unsigned long scheduledMinuteEpoch = (unsigned long)schedEpoch;
+      const unsigned long scheduledMinute = scheduledMinuteEpoch / 60;
+
+      const bool alreadyAttemptedThisBoot = (s.lastAttemptedEpoch == scheduledMinuteEpoch);
+      const bool alreadyRanPersisted = (feederLastScheduledMinute == scheduledMinute);
       const bool effective = s.effectiveEpoch <= scheduledMinuteEpoch;
 
-      if (!occurrenceStartedThisBoot || alreadyRan || !effective) {
+      if (alreadyAttemptedThisBoot || alreadyRanPersisted || !effective) {
         static unsigned long lastScheduleSkipLogMinute = 0;
-        if (lastScheduleSkipLogMinute != currentMinute) {
-          lastScheduleSkipLogMinute = currentMinute;
-          const char* reason = !occurrenceStartedThisBoot
-              ? "minute started before boot"
-              : (alreadyRan ? "already completed/attempted"
-                            : "schedule effective time is in the future");
+        if (lastScheduleSkipLogMinute != scheduledMinute) {
+          lastScheduleSkipLogMinute = scheduledMinute;
+          const char* reason = (alreadyAttemptedThisBoot || alreadyRanPersisted)
+              ? "already completed/attempted"
+              : "schedule effective time is in the future";
           Serial.printf("[FEEDER] Schedule %02d:%02d skipped: %s\n",
                         s.hour24, s.minute, reason);
         }
         continue;
       }
 
-      // Try once per wall-clock minute. Without this guard, a blocked start
-      // retries every second and floods serial/SD while never succeeding.
-      static unsigned long lastScheduledAttemptMinute = 0;
-      if (lastScheduledAttemptMinute == currentMinute) continue;
-      lastScheduledAttemptMinute = currentMinute;
+      s.lastAttemptedEpoch = scheduledMinuteEpoch;
 
-      Serial.printf("[FEEDER] Scheduled feed at %02d:%02d (%.1fg)\n",
-                    s.hour24, s.minute, s.grams);
+      Serial.printf("[FEEDER] Scheduled feed at %02d:%02d (%.1fg, delay=%lds)\n",
+                    s.hour24, s.minute, s.grams, diffSec);
       // Preserve occurrence identity in the durable device outcome log.
       feederLastScheduleKey = s.key;
       const int hour12 = s.hour24 % 12 == 0 ? 12 : s.hour24 % 12;
       feederScheduleTime = String(hour12) + ":" + (s.minute < 10 ? "0" : "") + String(s.minute) + (s.hour24 >= 12 ? " PM" : " AM");
-      startFeed("scheduled", s.grams, "", 0, 0, false);
+      startFeed("scheduled", s.grams, "", 0, 0, false, "", "",
+                (long long)scheduledMinuteEpoch * 1000LL);
       if (feederRunState == FEEDER_IDLE) {
         Serial.printf("[FEEDER] Scheduled feed did not start: %s\n",
                       feederStatusReason.isEmpty() ? "unknown reason" : feederStatusReason.c_str());
@@ -7805,7 +7818,7 @@ void startFeed(String source, float grams, String commandId, long long issuedAtM
   feederEventTank = localOnsite && !hasCurrentTankAssignment()
       ? String("") : currentTankId;
   feederOccurrenceEpoch = source == "scheduled"
-      ? startedAt - startedAt % 60
+      ? (coverOccurrenceMs > 0 ? (unsigned long)(coverOccurrenceMs / 1000LL) : startedAt - startedAt % 60)
       : startedAt >= 1700000000 ? startedAt : 0;
   if (source != "scheduled") {
     feederLastScheduleKey = "";
@@ -7846,7 +7859,7 @@ void startFeed(String source, float grams, String commandId, long long issuedAtM
     }
   }
   if (source == "scheduled") {
-    feederLastScheduledMinute = startedAt / 60;
+    feederLastScheduledMinute = feederOccurrenceEpoch / 60;
     if (!saveFeederState()) return; // Recovery retains and reserves the intent.
   }
   if (!commandId.isEmpty()) {
@@ -7889,11 +7902,11 @@ void startFeed(String source, float grams, String commandId, long long issuedAtM
   }
   if (blockedReason.isEmpty()) {
     String sensorRangeReason;
-    if (!canFeedSafely(sensorRangeReason, localOnsite)) {
+    if (!canFeedSafely(sensorRangeReason, localOnsite || source == "scheduled")) {
       blockedReason = sensorRangeReason;
     } else {
-      if (localOnsite && !feederConfigReady) {
-        Serial.printf("[FEEDER] No synced tank config; onsite feed uses firmware feed-level critical threshold %.0f%%\n",
+      if ((localOnsite || source == "scheduled") && !feederConfigReady) {
+        Serial.printf("[FEEDER] No synced tank config; feed uses firmware feed-level critical threshold %.0f%%\n",
                       FEED_LEVEL_CRITICAL_DEFAULT);
       }
       MutexGuard sensorLock(sensorStateMutex);
@@ -7925,7 +7938,7 @@ void startFeed(String source, float grams, String commandId, long long issuedAtM
       if (source == "scheduled") {
         // Consume the occurrence after its terminal safety decision so one
         // blocked schedule is logged once rather than retried each loop pass.
-        feederLastScheduledMinute = (unsigned long)blockedAt / 60;
+        feederLastScheduledMinute = feederOccurrenceEpoch / 60;
         saveFeederState();
       }
       sendFeederStatus();
