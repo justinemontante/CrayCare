@@ -343,6 +343,14 @@ SENSOR CALIBRATION
     both buffer solutions before using corrected readings for tank decisions;
     `CALSHOW` shows whether it is ON or OFF.
 
+  tempoffset [on|off|value]
+    Sets an empirical offset/correction for water temperature in degrees Celsius (°C).
+    Type `tempoffset on` to enable the stored correction, `tempoffset off` to disable it,
+    or `tempoffset <value>` to save and activate a signed offset from -20.00 to +20.00 °C
+    (e.g., `tempoffset -1.5` or `tempoffset +0.8`). A value of 0 disables it.
+    The setting is stored in NVS under `sensorcal` and applies to displayed LCD, alerted,
+    live Firebase (10s), and history readings. CALSHOW reports the active offset.
+
   doread
     In CALMODE with CALSTREAM DO selected, shows filtered voltage, estimated
     mg/L, current temperature, and whether the live voltage window is stable.

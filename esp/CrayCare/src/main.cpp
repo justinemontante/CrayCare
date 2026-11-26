@@ -1333,6 +1333,10 @@ float feedLevelEmptyVoltage = 0.50f;
 float feedLevelFullVoltage = 2.80f;
 
 
+// Optional empirical temperature offset in degrees Celsius; positive raises, negative lowers.
+float tempReadingOffset = 0.0f;
+bool tempReadingOffsetEnabled = false;
+
 float doVoltageScale = 4.0;
 float doVoltageOffset = 0.0;
 // Optional post-calibration correction in mg/L; positive raises, negative lowers DO.
@@ -2550,6 +2554,8 @@ float saturationDOmgL(float tempC) {
 bool saveSensorCalibrations() {
   if (!prefs.begin("sensorcal", false)) return false;
   bool saved = true;
+  saved &= prefs.putFloat("tempOffset", tempReadingOffset) == sizeof(float);
+  saved &= prefs.putBool("tempOffOn", tempReadingOffsetEnabled);
   saved &= prefs.putFloat("phV4Ref", 4.01f) == sizeof(float);
   saved &= prefs.putFloat("phSlope", phVoltageSlope) == sizeof(float);
   saved &= prefs.putFloat("phIntercept", phVoltageIntercept) == sizeof(float);
@@ -2601,6 +2607,8 @@ uint32_t saveCalibrationPoint(const char* key, float value) {
 
 void loadSensorCalibrations() {
   prefs.begin("sensorcal", true);
+  tempReadingOffset = prefs.getFloat("tempOffset", 0.0f);
+  tempReadingOffsetEnabled = prefs.getBool("tempOffOn", tempReadingOffset != 0.0f);
   phVoltageSlope = prefs.getFloat("phSlope", phVoltageSlope);
   phVoltageIntercept = prefs.getFloat("phIntercept", phVoltageIntercept);
   phReadingOffset = prefs.getFloat("phOffset", phReadingOffset);
@@ -3743,7 +3751,7 @@ void primeTemperatureBuffer() {
 
     tempCount = SMOOTH_WINDOW;
     tempIndex = 0;
-    smoothedTemp = ft;
+    smoothedTemp = ft + (tempReadingOffsetEnabled ? tempReadingOffset : 0.0f);
     tempSensorOK = true;
   }
 }
@@ -3795,9 +3803,11 @@ void readTemperatureSensor() {
 
     lastValidTemp = rawTemp;
     tempSensorOK = true;
-    smoothedTemp = computeAverage(tempBuffer, tempCount);
-    accumulateLiveReading(liveTempWindow, rawTemp);
-    ACCUM_WINDOW(winTempSum, winTempN, rawTemp);
+    const float rawAvg = computeAverage(tempBuffer, tempCount);
+    smoothedTemp = rawAvg + (tempReadingOffsetEnabled ? tempReadingOffset : 0.0f);
+    const float liveVal = rawTemp + (tempReadingOffsetEnabled ? tempReadingOffset : 0.0f);
+    accumulateLiveReading(liveTempWindow, liveVal);
+    ACCUM_WINDOW(winTempSum, winTempN, liveVal);
   } else {
     tempSkipCount++;
 
@@ -4364,9 +4374,10 @@ void printSavedSensorCalibrations() {
                 v4, ref4, v686, v9, ref9, pairName, phFitMode, phFitPointCount,
                 phVoltageSlope, phVoltageIntercept,
                 phReadingOffsetEnabled ? "ON " : "OFF ", phReadingOffset);
-  Serial.printf("[CAL NVM] DO scale=%.5f fitOffset=%.5f outputCorrection=%s%+.2f mg/L | Turb mode=%u-point 0NTU=%.4fV 500NTU=%.4fV 1000NTU=%.4fV mapping=%s (max %.0f NTU)\n",
+  Serial.printf("[CAL NVM] DO scale=%.5f fitOffset=%.5f outputCorrection=%s%+.2f mg/L | Temp offset=%s%+.2f C | Turb mode=%u-point 0NTU=%.4fV 500NTU=%.4fV 1000NTU=%.4fV mapping=%s (max %.0f NTU)\n",
                 doVoltageScale, doVoltageOffset,
                 doReadingOffsetEnabled ? "ON " : "OFF ", doReadingOffset,
+                tempReadingOffsetEnabled ? "ON " : "OFF ", tempReadingOffset,
                 turbidityCalMode,
                 turbidityVClear, turbidityVDirty, turbidityV1000,
                 turbidityCalibrationValid() ? "VALID" : "INVALID/INCOMPLETE",
@@ -5968,6 +5979,57 @@ void loop() {
       }
       cmd = "";
     }
+    if (cmd == "tempoffset" || cmd.startsWith("tempoffset ") ||
+        cmd.startsWith("set_temp_offset ") || cmd.startsWith("cal_temp_offset ")) {
+      String offsetText = "";
+      if (cmd.startsWith("tempoffset ")) offsetText = cmd.substring(11);
+      else if (cmd.startsWith("set_temp_offset ")) offsetText = cmd.substring(16);
+      else if (cmd.startsWith("cal_temp_offset ")) offsetText = cmd.substring(16);
+      offsetText.trim();
+      if (offsetText.length() == 0) {
+        Serial.printf("[TEMP] Output correction %s (%+.2f C). Use tempoffset on|off or tempoffset <value>.\n",
+                      tempReadingOffsetEnabled ? "ON" : "OFF", tempReadingOffset);
+      } else if (offsetText == "on" || offsetText == "off") {
+        const bool enabled = offsetText == "on";
+        if (!prefs.begin("sensorcal", false)) {
+          Serial.println("[TEMP] Could not open NVS; correction activation was not changed.");
+        } else {
+          const bool saved = prefs.putBool("tempOffOn", enabled);
+          prefs.end();
+          if (saved) {
+            tempReadingOffsetEnabled = enabled;
+            Serial.printf("[TEMP] Output correction %s; stored value is %+.2f C.\n",
+                          enabled ? "ON" : "OFF", tempReadingOffset);
+          } else {
+            Serial.println("[TEMP] NVS write failed; previous activation state retained.");
+          }
+        }
+      } else {
+        char* end = nullptr;
+        const float requestedOffset = strtof(offsetText.c_str(), &end);
+        if (end == offsetText.c_str() || *end != '\0' ||
+            !isfinite(requestedOffset) || requestedOffset < -20.0f ||
+            requestedOffset > 20.0f) {
+          Serial.println("[TEMP] Invalid correction. Use a value from -20.00 to 20.00 C.");
+        } else if (!prefs.begin("sensorcal", false)) {
+          Serial.println("[TEMP] Could not open NVS; correction was not changed.");
+        } else {
+          bool saved = prefs.putFloat("tempOffset", requestedOffset) == sizeof(float);
+          saved &= prefs.putBool("tempOffOn", requestedOffset != 0.0f);
+          prefs.end();
+          if (saved) {
+            tempReadingOffset = requestedOffset;
+            tempReadingOffsetEnabled = requestedOffset != 0.0f;
+            Serial.printf("[TEMP] Saved correction %+.2f C; activation %s.\n",
+                          tempReadingOffset,
+                          tempReadingOffsetEnabled ? "ON" : "OFF");
+          } else {
+            Serial.println("[TEMP] NVS write failed; previous correction retained.");
+          }
+        }
+      }
+      cmd = "";
+    }
     if (cmd == "doread") {
       if (!calibrationMode) {
         Serial.println("[CAL] Enter CALMODE ON first.");
@@ -6526,7 +6588,6 @@ void loop() {
     processFeederCommands();
     lastFeederCmdCheckMs = millis();
     now = lastFeederCmdCheckMs;
-    if (feederRunState != FEEDER_IDLE) return;
   }
 
   if (networkAvailable && hasCurrentTankAssignment() &&
@@ -6546,7 +6607,6 @@ void loop() {
   if (now - lastFeederScheduleCheckMs >= FEEDER_SCHEDULE_CHECK_MS) {
     lastFeederScheduleCheckMs = now;
     checkScheduledFeed();
-    if (feederRunState != FEEDER_IDLE) return;
   }
 
   // ─── Feeder state machine tick ───
@@ -7934,6 +7994,7 @@ void processFeederTick() {
       setGateAngle(gateOpenAngle);
       feederStepMs = now;
       feederRunState = FEEDER_PAUSE_F;
+      feederStatusReason = String(feederCurrentCycle + 1) + "/" + String(feederMaxCycles) + "g";
       Serial.printf("[FEEDER] Gate open %d/%d (1 g each)\n",
         feederCurrentCycle + 1, feederMaxCycles);
       break;
@@ -7957,9 +8018,14 @@ void processFeederTick() {
           blowerAutoOff();
           feederRunState = FEEDER_DONE;
         } else {
-          // Next 1 g actuation
+          // Relentless progression: guaranteed next 1 g actuation until feederMaxCycles
           feederRunState = FEEDER_FORWARD;
         }
+      } else if (gateServoAttached) {
+        // Quietly re-assert PWM close duty without spamming Serial
+        int pulseUs = map(constrain(gateCloseAngle, 0, GATE_MAX_ANGLE),
+                          0, GATE_MAX_ANGLE, GATE_PULSE_MIN_US, GATE_PULSE_MAX_US);
+        ledcWrite(SERVO_LEDC_CHANNEL, _servoPulseToDuty(pulseUs));
       }
       break;
 
