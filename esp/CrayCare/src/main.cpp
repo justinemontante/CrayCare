@@ -7363,7 +7363,11 @@ bool flushPendingFeedNowLog() {
     tankId = commandTank;
     logId = hardwareId + "_cmd_" + commandId;
     payload = interrupted.raw();
-    if (!storePendingFeedNowLog(tankId, logId, payload)) return false;
+    // Best-effort cache in NVS; if NVS is full (NOT_ENOUGH_SPACE), still
+    // proceed to upload directly to Firestore and clear cmd_id to avoid a deadlock.
+    if (!storePendingFeedNowLog(tankId, logId, payload)) {
+      Serial.println("[FEEDER LOG] NVS full for log_json; uploading interrupted outcome directly");
+    }
   }
 
   if (tankId.isEmpty() || logId.isEmpty()) return false;
@@ -7851,11 +7855,15 @@ void startFeed(String source, float grams, String commandId, long long issuedAtM
                   "failed", grams, -1, -1);
     feederWritingIntent = false;
     if (!hasPendingFeederRecovery(feederEventKey)) {
-      feederStatus = "blocked";
-      feederStatusReason = "Cannot persist feed recovery marker";
-      Serial.println("[FEEDER] BLOCKED: recovery marker could not be saved to NVS, SD, or LittleFS");
-      sendFeederStatus();
-      return;
+      if (localOnsite) {
+        Serial.println("[FEEDER] Warning: recovery marker skipped (NVS/FS full); proceeding with onsite feed");
+      } else {
+        feederStatus = "blocked";
+        feederStatusReason = "Cannot persist feed recovery marker";
+        Serial.println("[FEEDER] BLOCKED: recovery marker could not be saved to NVS, SD, or LittleFS");
+        sendFeederStatus();
+        return;
+      }
     }
   }
   if (source == "scheduled") {
@@ -8210,7 +8218,25 @@ void pushFeederLog(String action, String type, String status,
     // event ID lets retries safely treat HTTP 409 as already recorded.
     const String logId = hardwareId + "_" + feederEventKey;
     if (!storePendingFeedNowLog(feederEventTank, logId, json.raw())) {
-      Serial.println("[FEEDER LOG] Could not persist Feed Now result in NVS; command marker retained");
+      Serial.println("[FEEDER LOG] NVS full/unavailable for Feed Now outbox; attempting direct upload");
+      if (WiFi.status() == WL_CONNECTED && ensureFirebaseReady()) {
+        const String collection = "tanks/" + feederEventTank + "/feeder_logs";
+        const String payloadStr = json.raw();
+        const bool uploaded = Firebase.Firestore.createDocument(&fbdo, FIREBASE_PROJECT_ID, "",
+            collection.c_str(), logId.c_str(), payloadStr.c_str(), "");
+        const bool duplicate = !uploaded && fbdo.httpCode() == 409;
+        if (uploaded || duplicate) {
+          if (prefs.begin("feederstate", false)) {
+            if (prefs.isKey("cmd_id")) prefs.remove("cmd_id");
+            if (prefs.isKey("cmd_tank")) prefs.remove("cmd_tank");
+            if (prefs.isKey("cmd_grams")) prefs.remove("cmd_grams");
+            prefs.end();
+          }
+          Serial.printf("[FEEDER LOG] Feed Now outcome saved directly to Firestore (%s)\n", logId.c_str());
+          return;
+        }
+      }
+      Serial.println("[FEEDER LOG] Direct upload failed; command marker retained");
       return;
     }
     flushPendingFeedNowLog();
