@@ -5,6 +5,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../theme/app_colors.dart';
 import '../widgets/gradient_button.dart';
+import '../widgets/animated_cray_logo.dart';
 import 'signup_screen.dart';
 import 'verify_screen.dart';
 import 'main_shell.dart';
@@ -20,6 +21,7 @@ class LoginScreen extends StatefulWidget {
 
 class _LoginScreenState extends State<LoginScreen> {
   bool _obscurePassword = true;
+  int _logoReplayKey = 0;
   bool _rememberMe = false;
 
   // SEPARATE LOADING STATES
@@ -554,12 +556,14 @@ class _LoginScreenState extends State<LoginScreen> {
                 padding: const EdgeInsets.fromLTRB(28, 32, 28, 24),
                 child: Column(
                   children: [
-                    Image.asset(
-                      'assets/images/logo.png',
-                      width: 130,
-                      fit: BoxFit.contain,
+                    AnimatedCrayLogo(
+                      key: ValueKey(_logoReplayKey),
+                      size: 120,
+                      ringPadding: 34,
+                      startDelay: const Duration(milliseconds: 150),
+                      fillDuration: const Duration(milliseconds: 2200),
                     ),
-                    const SizedBox(height: 8),
+                    const SizedBox(height: 4),
                     const Row(
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
@@ -912,7 +916,7 @@ class _LoginScreenState extends State<LoginScreen> {
                               GestureDetector(
                                 onTap: _anyLoading
                                     ? null
-                                    : () {
+                                    : () async {
                                         _formKey.currentState?.reset();
                                         setState(() {
                                           _loginError = null;
@@ -922,12 +926,15 @@ class _LoginScreenState extends State<LoginScreen> {
 
                                         FocusScope.of(context).unfocus();
 
-                                        Navigator.push(
+                                        await Navigator.push(
                                           context,
                                           smoothPageRoute(
                                             (_) => const SignupScreen(),
                                           ),
                                         );
+                                        if (mounted) {
+                                          setState(() => _logoReplayKey++);
+                                        }
                                       },
                                 child: const Text(
                                   'Sign up',

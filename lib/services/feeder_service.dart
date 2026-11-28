@@ -271,8 +271,7 @@ class FeederService extends ChangeNotifier {
         if (status != 'completed' && status != 'forced') continue;
         completedFeeds++;
 
-        final rawGrams = data['estimated_dispensed_grams'] ??
-            data['requested_grams'] ??
+        final rawGrams = data['requested_grams'] ??
             data['grams'];
         double? parsedGrams;
         if (rawGrams is num && rawGrams.isFinite) {
@@ -617,8 +616,10 @@ class FeederService extends ChangeNotifier {
                             double.tryParse(data['requested_grams']?.toString() ?? '') ??
                             double.tryParse(data['grams']?.toString() ?? ''),
                         estimatedDispensedGrams:
-                            (data['estimated_dispensed_grams'] as num?)?.toDouble() ??
-                            double.tryParse(data['estimated_dispensed_grams']?.toString() ?? ''),
+                            (data['requested_grams'] as num?)?.toDouble() ??
+                            (data['grams'] as num?)?.toDouble() ??
+                            double.tryParse(data['requested_grams']?.toString() ?? '') ??
+                            double.tryParse(data['grams']?.toString() ?? ''),
                         occurrenceTimestamp: data['occurrence_at'] == null
                             ? null
                             : _parseLoggedAtMillis(data['occurrence_at']),

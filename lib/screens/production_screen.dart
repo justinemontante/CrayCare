@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../theme/app_colors.dart';
 import '../services/tank_service.dart';
+import '../widgets/animated_banner_bubbles.dart';
 import '../widgets/production/crayfish/crayfish_overview_tab.dart';
 import '../widgets/production/crayfish/crayfish_sampling_tab.dart';
 import '../widgets/production/crayfish/crayfish_trends_tab.dart';
@@ -240,15 +241,24 @@ class ProductionScreenState extends State<ProductionScreen> {
       clipBehavior: Clip.antiAlias,
       child: Stack(
         children: [
-          Positioned(
+          const Positioned.fill(
+            child: IgnorePointer(
+              child: AnimatedBannerBubbles(),
+            ),
+          ),
+          const Positioned(
             right: 0,
             bottom: 0,
             width: 170,
             height: 100,
-            child: Image.asset(
-              'assets/images/crayfish_seaweed_tank.png',
-              fit: BoxFit.contain,
-              alignment: Alignment.bottomRight,
+            child: IgnorePointer(
+              child: AnimatedBannerArt(
+                assetPath: 'assets/images/crayfish_seaweed_tank.png',
+                swayAmount: 0.030,
+                breathAmount: 0.014,
+                floatYAmount: 0.0,
+                duration: Duration(milliseconds: 4200),
+              ),
             ),
           ),
           Padding(

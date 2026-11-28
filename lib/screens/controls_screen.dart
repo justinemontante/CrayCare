@@ -3,8 +3,10 @@ import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import '../theme/app_colors.dart';
+import '../widgets/animated_banner_bubbles.dart';
 import '../widgets/controls/feeder_tab.dart';
 import '../widgets/controls/feed_now_sheet.dart';
+import '../widgets/controls/dispensing_blower_animation.dart';
 import '../widgets/controls/actuators_tab.dart';
 import '../models/control_types.dart';
 import '../services/feeder_service.dart';
@@ -1043,7 +1045,10 @@ class ControlsScreenState extends State<ControlsScreen> {
         child: Center(
           child: Container(
             margin: const EdgeInsets.symmetric(horizontal: 48),
-            padding: const EdgeInsets.symmetric(vertical: 32, horizontal: 24),
+            padding: EdgeInsets.symmetric(
+              vertical: isDispensing ? 26 : 32,
+              horizontal: 24,
+            ),
             decoration: BoxDecoration(
               color: Colors.white,
               borderRadius: BorderRadius.circular(20),
@@ -1051,27 +1056,25 @@ class ControlsScreenState extends State<ControlsScreen> {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Container(
-                  padding: const EdgeInsets.all(16),
-                  decoration: BoxDecoration(
-                    color: isFailed
-                        ? AppColors.critical.withValues(alpha: 0.12)
-                        : isDone
-                        ? AppColors.success.withValues(alpha: 0.12)
-                        : AppColors.primary.withValues(alpha: 0.12),
-                    shape: BoxShape.circle,
+                if (isDispensing)
+                  const SizedBox(
+                    width: double.infinity,
+                    height: 92,
+                    child: DispensingBlowerAnimation(),
+                  )
+                else
+                  Container(
+                    padding: const EdgeInsets.all(16),
+                    decoration: BoxDecoration(
+                      color: isFailed
+                          ? AppColors.critical.withValues(alpha: 0.12)
+                          : isDone
+                          ? AppColors.success.withValues(alpha: 0.12)
+                          : AppColors.primary.withValues(alpha: 0.12),
+                      shape: BoxShape.circle,
+                    ),
+                    child: Icon(icon, color: iconColor, size: 48),
                   ),
-                  child: isDispensing
-                      ? const SizedBox(
-                          width: 48,
-                          height: 48,
-                          child: CircularProgressIndicator(
-                            strokeWidth: 4,
-                            color: AppColors.primary,
-                          ),
-                        )
-                      : Icon(icon, color: iconColor, size: 48),
-                ),
                 const SizedBox(height: 20),
                 Text(
                   title,
@@ -1118,15 +1121,24 @@ class ControlsScreenState extends State<ControlsScreen> {
       clipBehavior: Clip.antiAlias,
       child: Stack(
         children: [
-          Positioned(
+          const Positioned.fill(
+            child: IgnorePointer(
+              child: AnimatedBannerBubbles(),
+            ),
+          ),
+          const Positioned(
             right: 0,
             bottom: 0,
             width: 220,
             height: 140,
-            child: Image.asset(
-              'assets/images/controls_image.png',
-              fit: BoxFit.contain,
-              alignment: Alignment.bottomRight,
+            child: IgnorePointer(
+              child: AnimatedBannerArt(
+                assetPath: 'assets/images/controls_image.png',
+                swayAmount: 0.048,
+                breathAmount: 0.018,
+                floatYAmount: 0.0,
+                duration: Duration(milliseconds: 3800),
+              ),
             ),
           ),
           Padding(

@@ -100,12 +100,12 @@ function zoneInfo(value, cfg, sensor = null) {
     } else if (value < cfg.goodLow || value > cfg.goodHigh) {
       zone = "poor";
     } else {
-      zone = "good";
+      zone = "optimal";
     }
   }
 
   let nearBoundary = null;
-  if (zone === "good") {
+  if (zone === "optimal") {
     if (cfg.goodLow !== -Infinity && value - cfg.goodLow <= cfg.proximity) {
       nearBoundary = "lower";
     } else if (cfg.goodHigh !== Infinity && cfg.goodHigh - value <= cfg.proximity) {
@@ -185,17 +185,17 @@ function analyzeTrends(recentReadings, prevResult) {
 
 function computeLifecycle(direction, zone, previous, cfg, latestValue) {
   const previousLifecycle = previous.lifecycle || "normal";
-  const previousZone = previous.zone || "good";
+  const previousZone = previous.zone || "optimal";
 
-  if (zone.zone === "good" && direction.direction === "stable") {
-    if (previousZone !== "good" ||
+  if (zone.zone === "optimal" && direction.direction === "stable") {
+    if (previousZone !== "optimal" ||
         (previousLifecycle !== "normal" && previousLifecycle !== "recovered")) {
       return "recovered";
     }
     return "normal";
   }
 
-  if (zone.zone === "good" && zone.nearBoundary) {
+  if (zone.zone === "optimal" && zone.nearBoundary) {
     const towardBoundary =
       (zone.nearBoundary === "lower" && direction.direction === "falling") ||
       (zone.nearBoundary === "upper" && direction.direction === "rising");
@@ -210,13 +210,13 @@ function computeLifecycle(direction, zone, previous, cfg, latestValue) {
     return "normal";
   }
 
-  if (zone.zone === "good") {
-    if (previousZone !== "good") return "recovered";
+  if (zone.zone === "optimal") {
+    if (previousZone !== "optimal") return "recovered";
     if (previousLifecycle !== "normal" && previousLifecycle !== "recovered") return "improving";
     return "normal";
   }
 
-  if (previousZone === "good" &&
+  if (previousZone === "optimal" &&
       (previousLifecycle === "normal" || previousLifecycle === "recovered")) {
     return "new";
   }

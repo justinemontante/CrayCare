@@ -216,10 +216,8 @@ function getCompoundBiologicalNotes(values, perSensorClasses) {
     notes.push(
       "Low oxygen alongside acidic pH reflects elevated respiration and carbon dioxide buildup in the water column"
     );
-  }
-
-  // Pair 11: Extreme pH (Acidic or Alkaline) + Low DO
-  if ((phLow || phHigh) && doLow) {
+  } else if ((phLow || phHigh) && doLow) {
+    // Pair 11: Extreme pH (Acidic or Alkaline) + Low DO
     notes.push(
       "Simultaneous pH imbalance and low oxygen place extra strain on gill respiration and ion regulation"
     );
@@ -468,8 +466,17 @@ function insightFor(
       `Dissolved Oxygen is slightly low at ${doValue.toFixed(2)} mg/L and should be monitored to prevent oxygen stress`
     );
   } else {
+    const do6hDrop =
+      prediction === 2 &&
+      longTermTrend?.dissolved_oxygen?.direction === "falling" &&
+      Math.abs(longTermTrend.dissolved_oxygen.change) > 1.0 &&
+      !sensorTrends?.dissolved_oxygen?.nearBoundary
+        ? `, even after a ${Math.abs(longTermTrend.dissolved_oxygen.change).toFixed(2)} mg/L dip over the past 6 hours, still`
+        : doValue <= 5.5
+          ? ", holding just above the comfort threshold, still"
+          : "";
     optimalBenefits.push(
-      `high Dissolved Oxygen (${doValue.toFixed(2)} mg/L) supports efficient respiration and active feeding`
+      `high Dissolved Oxygen (${doValue.toFixed(2)} mg/L)${do6hDrop} supports efficient respiration and active feeding`
     );
     optimalShortNames.push(`DO (${doValue.toFixed(2)} mg/L)`);
   }
@@ -487,8 +494,17 @@ function insightFor(
       `Turbidity is slightly elevated at ${turbidity.toFixed(1)} NTU and should be monitored to avoid mild gill fouling`
     );
   } else {
+    const turb6hRise =
+      prediction === 2 &&
+      longTermTrend?.turbidity?.direction === "rising" &&
+      longTermTrend.turbidity.change > 10.0 &&
+      !sensorTrends?.turbidity?.nearBoundary
+        ? `, despite a ${longTermTrend.turbidity.change.toFixed(1)} NTU rise over the past 6 hours, still`
+        : turbidity >= 20.0
+          ? ", nearing the upper optimal limit, still"
+          : "";
     optimalBenefits.push(
-      `low turbidity (${turbidity.toFixed(1)} NTU) prevents gill fouling and respiratory stress`
+      `low turbidity (${turbidity.toFixed(1)} NTU)${turb6hRise} prevents gill fouling and respiratory stress`
     );
     optimalShortNames.push(`Turbidity (${turbidity.toFixed(1)} NTU)`);
   }
@@ -522,15 +538,28 @@ function insightFor(
       const manilaHour = getManilaHour(recordedAt);
       if (manilaHour !== null && manilaHour >= 0 && manilaHour < 7) {
         tempTimeNote =
-          "This is consistent with expected nocturnal cooling during early morning hours (Boyd & Tucker, 1998). Temperature typically recovers after sunrise.";
+          "This is consistent with expected nocturnal cooling during early morning hours. Temperature typically recovers after sunrise.";
       } else if (manilaHour !== null && manilaHour >= 7 && manilaHour < 19) {
         tempTimeNote =
           "Water temperature is below the optimal range during daytime, which may indicate inadequate heating or unusual weather conditions.";
       }
     }
   } else {
+    const temp6hDrop =
+      prediction === 2 &&
+      longTermTrend?.temperature?.direction === "falling" &&
+      Math.abs(longTermTrend.temperature.change) > 1.0 &&
+      !sensorTrends?.temperature?.nearBoundary
+        ? `, even with a ${Math.abs(longTermTrend.temperature.change).toFixed(1)}°C cooling over the past 6 hours, still`
+        : "";
+    const tempEdge =
+      !temp6hDrop && temperature <= 26.5
+        ? " on the cooler side of the optimal range"
+        : !temp6hDrop && temperature >= 28.5
+          ? " on the warmer side of the optimal range"
+          : "";
     optimalBenefits.push(
-      `optimal Temperature (${temperature.toFixed(1)}°C) maintains steady metabolic activity`
+      `optimal Temperature (${temperature.toFixed(1)}°C)${temp6hDrop}${tempEdge} maintains steady metabolic activity`
     );
     optimalShortNames.push(`Temperature (${temperature.toFixed(1)}°C)`);
   }
@@ -560,8 +589,14 @@ function insightFor(
         : `pH is slightly acidic at ${ph.toFixed(2)} and should be monitored to support proper shell hardening`
     );
   } else {
+    const phEdge =
+      ph <= 6.7
+        ? " near the acidic end of the optimal range"
+        : ph >= 8.3
+          ? " near the alkaline end of the optimal range"
+          : "";
     optimalBenefits.push(
-      `balanced pH (${ph.toFixed(2)}) promotes proper shell hardening after molting`
+      `balanced pH (${ph.toFixed(2)})${phEdge} promotes proper shell hardening after molting`
     );
     optimalShortNames.push(`pH (${ph.toFixed(2)})`);
   }
@@ -678,39 +713,6 @@ function insightFor(
   );
   if (waterLevelNote) {
     sentences.push(waterLevelNote);
-  }
-
-  if (prediction === 2 && longTermTrend) {
-    if (
-      longTermTrend.temperature &&
-      longTermTrend.temperature.direction === "falling" &&
-      Math.abs(longTermTrend.temperature.change) > 1.0
-    ) {
-      const dropC = Math.abs(longTermTrend.temperature.change).toFixed(1);
-      sentences.push(
-        `Note: Water temperature has declined by ${dropC}°C over the past 6 hours. While currently within optimal range, sustained cooling may push it below the 26.0°C optimal threshold. Monitor closely (Boyd & Tucker, 1998).`
-      );
-    }
-    if (
-      longTermTrend.dissolved_oxygen &&
-      longTermTrend.dissolved_oxygen.direction === "falling" &&
-      Math.abs(longTermTrend.dissolved_oxygen.change) > 1.0
-    ) {
-      const dropDo = Math.abs(longTermTrend.dissolved_oxygen.change).toFixed(2);
-      sentences.push(
-        `Note: Dissolved Oxygen has declined by ${dropDo} mg/L over the past 6 hours. While still within optimal range, sustained oxygen loss can lead to hypoxia stress if aeration is insufficient (Boyd & Tucker, 1998).`
-      );
-    }
-    if (
-      longTermTrend.turbidity &&
-      longTermTrend.turbidity.direction === "rising" &&
-      longTermTrend.turbidity.change > 10.0
-    ) {
-      const riseTurb = longTermTrend.turbidity.change.toFixed(1);
-      sentences.push(
-        `Note: Turbidity has increased by ${riseTurb} NTU over the past 6 hours. While still within optimal limits, rising suspended solids may indicate accumulating waste or uneaten feed.`
-      );
-    }
   }
 
   const isGoodResult = prediction === 2 && rangeClass === 2;

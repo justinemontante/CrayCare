@@ -1,9 +1,11 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import '../theme/app_colors.dart';
 import '../widgets/section_label.dart';
+import '../widgets/animated_banner_bubbles.dart';
 import '../widgets/dashboard/water_quality_classification_card.dart';
 import '../services/database_service.dart';
 import '../services/sensor_service.dart';
@@ -239,6 +241,17 @@ class DashboardScreenState extends State<DashboardScreen>
     }
   }
 
+  (IconData, Color) _getGreetingIcon() {
+    final hour = DateTime.now().hour;
+    if (hour < 12) {
+      return (Icons.wb_sunny_rounded, const Color(0xFFF59E0B));
+    } else if (hour < 18) {
+      return (Icons.wb_twilight_rounded, const Color(0xFFEA580C));
+    } else {
+      return (Icons.nightlight_round, const Color(0xFF0F766E));
+    }
+  }
+
   // DYNAMIC DATE FORMATTER (Para hindi hardcoded ang May 12, 2026)
   String _getFormattedDate() {
     final now = DateTime.now();
@@ -362,23 +375,26 @@ class DashboardScreenState extends State<DashboardScreen>
         borderRadius: BorderRadius.circular(16),
         border: Border.all(color: AppColors.darkWith(0.08)),
         boxShadow: AppShadows.card,
+        gradient: const LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [
+            Color(0xFFF8FFFF),
+            Color(0xFFF2FDFD),
+            Color(0xFFE8FAFA),
+            Color(0xFFDAF4F5),
+          ],
+        ),
       ),
       child: Stack(
         children: [
-          Container(
-            padding: const EdgeInsets.fromLTRB(12, 23, 20, 23),
-            decoration: const BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                colors: [
-                  Color(0xFFF8FFFF),
-                  Color(0xFFF2FDFD),
-                  Color(0xFFE8FAFA),
-                  Color(0xFFDAF4F5),
-                ],
-              ),
+          const Positioned.fill(
+            child: IgnorePointer(
+              child: AnimatedBannerBubbles(),
             ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 23, 20, 23),
             child: Row(
               children: [
                 Container(
@@ -396,13 +412,27 @@ class DashboardScreenState extends State<DashboardScreen>
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       // GREETING NAME CONNECTED TO FIREBASE (FIRST NAME ONLY)
-                      Text(
-                        '${_getGreetingTime()}, ${_getFirstName()}!',
-                        style: const TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w700,
-                          color: AppColors.darkText,
-                        ),
+                      Builder(
+                        builder: (context) {
+                          final (greetIcon, greetColor) = _getGreetingIcon();
+                          return Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(greetIcon, size: 15, color: greetColor),
+                              const SizedBox(width: 6),
+                              Flexible(
+                                child: Text(
+                                  '${_getGreetingTime()}, ${_getFirstName()}!',
+                                  style: const TextStyle(
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.w700,
+                                    color: AppColors.darkText,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          );
+                        },
                       ),
                       const SizedBox(height: 3),
                       // DYNAMIC DATE BASED ON PHONE TIME
@@ -429,15 +459,13 @@ class DashboardScreenState extends State<DashboardScreen>
               ],
             ),
           ),
-          Positioned(
+          const Positioned(
             top: 0,
             bottom: 0,
             right: 0,
             width: 190,
-            child: Image.asset(
-              'assets/images/seaweedImage.png',
-              fit: BoxFit.contain,
-              alignment: Alignment.bottomRight,
+            child: IgnorePointer(
+              child: _AnimatedGreetingSeaweed(),
             ),
           ),
         ],
@@ -1739,8 +1767,19 @@ class DashboardScreenState extends State<DashboardScreen>
                       borderRadius: BorderRadius.circular(6),
                     ),
                   ),
-                  FractionallySizedBox(
-                    widthFactor: progress,
+                  TweenAnimationBuilder<double>(
+                    tween: Tween<double>(
+                      begin: 0.0,
+                      end: progress.clamp(0.0, 1.0),
+                    ),
+                    duration: const Duration(milliseconds: 450),
+                    curve: Curves.easeOutCubic,
+                    builder: (context, animatedProgress, child) {
+                      return FractionallySizedBox(
+                        widthFactor: animatedProgress,
+                        child: child,
+                      );
+                    },
                     child: Container(
                       height: 8,
                       decoration: BoxDecoration(
@@ -2406,13 +2445,29 @@ class _GaugeCardState extends State<_GaugeCard> {
                     crossAxisAlignment: CrossAxisAlignment.baseline,
                     textBaseline: TextBaseline.alphabetic,
                     children: [
-                      Text(
-                        widget.value,
-                        style: const TextStyle(
-                          fontSize: 26,
-                          fontWeight: FontWeight.w900,
-                          color: AppColors.dark,
-                          height: 1,
+                      AnimatedSwitcher(
+                        duration: const Duration(milliseconds: 300),
+                        switchInCurve: Curves.easeOutCubic,
+                        switchOutCurve: Curves.easeInCubic,
+                        transitionBuilder: (child, animation) => FadeTransition(
+                          opacity: animation,
+                          child: SlideTransition(
+                            position: Tween<Offset>(
+                              begin: const Offset(0, 0.14),
+                              end: Offset.zero,
+                            ).animate(animation),
+                            child: child,
+                          ),
+                        ),
+                        child: Text(
+                          widget.value,
+                          key: ValueKey<String>(widget.value),
+                          style: const TextStyle(
+                            fontSize: 26,
+                            fontWeight: FontWeight.w900,
+                            color: AppColors.dark,
+                            height: 1,
+                          ),
                         ),
                       ),
                       const SizedBox(width: 3),
@@ -2427,7 +2482,9 @@ class _GaugeCardState extends State<_GaugeCard> {
                     ],
                   ),
                 ),
-                Container(
+                AnimatedContainer(
+                  duration: const Duration(milliseconds: 280),
+                  curve: Curves.easeOutCubic,
                   margin: const EdgeInsets.symmetric(vertical: 8),
                   padding: const EdgeInsets.symmetric(
                     horizontal: 12,
@@ -2538,6 +2595,66 @@ class _AnimatedDaysLeftState extends State<_AnimatedDaysLeft>
           fontWeight: FontWeight.w600,
           color: AppColors.primary,
         ),
+      ),
+    );
+  }
+}
+
+/// Isolated underwater animation for the greeting card's seaweed artwork:
+/// - Anchored at bottomRight so the pebbles/base stay planted while blades sway
+/// - Subtle translucent bubbles gently drifting upward inside the 190px slot
+class _AnimatedGreetingSeaweed extends StatefulWidget {
+  const _AnimatedGreetingSeaweed();
+
+  @override
+  State<_AnimatedGreetingSeaweed> createState() =>
+      _AnimatedGreetingSeaweedState();
+}
+
+class _AnimatedGreetingSeaweedState extends State<_AnimatedGreetingSeaweed>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 3800),
+    )..repeat();
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return RepaintBoundary(
+      child: AnimatedBuilder(
+        animation: _ctrl,
+        child: Image.asset(
+          'assets/images/seaweedImage.png',
+          fit: BoxFit.contain,
+          alignment: Alignment.bottomRight,
+          gaplessPlayback: true,
+        ),
+        builder: (context, seaweedChild) {
+          final theta = _ctrl.value * 2 * math.pi;
+          final skew = math.sin(theta) * 0.052;
+          final stretchY = 1.0 + math.sin(theta * 2) * 0.020;
+          final matrix = Matrix4.identity()
+            ..setEntry(0, 1, skew)
+            ..scaleByDouble(1.0, stretchY, 1.0, 1.0);
+
+          return Transform(
+            alignment: Alignment.bottomRight,
+            transform: matrix,
+            child: seaweedChild,
+          );
+        },
       ),
     );
   }

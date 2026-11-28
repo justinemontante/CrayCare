@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import '../theme/app_colors.dart';
 import '../widgets/gradient_button.dart';
+import '../widgets/animated_cray_logo.dart';
 import 'verify_screen.dart';
 import 'main_shell.dart';
 import '../services/auth_service.dart';
@@ -170,12 +171,13 @@ class _SignupScreenState extends State<SignupScreen> {
               padding: const EdgeInsets.fromLTRB(28, 24, 28, 24),
               child: Column(
                 children: [
-                  Image.asset(
-                    'assets/images/logo.png',
-                    width: 130,
-                    fit: BoxFit.contain,
+                  const AnimatedCrayLogo(
+                    size: 120,
+                    ringPadding: 34,
+                    startDelay: Duration(milliseconds: 150),
+                    fillDuration: Duration(milliseconds: 2200),
                   ),
-                  const SizedBox(height: 8),
+                  const SizedBox(height: 4),
                   const Row(
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [

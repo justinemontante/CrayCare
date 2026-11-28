@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import '../theme/app_colors.dart';
+import '../widgets/animated_banner_bubbles.dart';
 import 'login_screen.dart';
 import '../widgets/settings/settings_menu.dart';
 import '../widgets/settings/profile_edit_form.dart';
@@ -691,13 +692,19 @@ class _SettingsScreenState extends State<SettingsScreen>
         child: Stack(
           children: [
             Positioned.fill(
-              child: Align(
-                alignment: const Alignment(0.7, 0),
-                child: Transform.scale(
-                  scale: 1.8,
-                  child: Image.asset(
-                    'assets/images/crayfish_stage_image.png',
-                    fit: BoxFit.contain,
+              child: IgnorePointer(
+                child: Align(
+                  alignment: const Alignment(0.7, 0),
+                  child: Transform.scale(
+                    scale: 1.8,
+                    child: const AnimatedBannerArt(
+                      assetPath: 'assets/images/crayfish_stage_image.png',
+                      swayAmount: 0.042,
+                      breathAmount: 0.018,
+                      floatYAmount: 0.0,
+                      duration: Duration(milliseconds: 3800),
+                      alignment: Alignment.bottomCenter,
+                    ),
                   ),
                 ),
               ),

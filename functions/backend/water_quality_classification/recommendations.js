@@ -406,7 +406,8 @@ function recommendationFor(
         if (
           longTermTrend.temperature &&
           longTermTrend.temperature.direction === "falling" &&
-          Math.abs(longTermTrend.temperature.change) > 1.0
+          Math.abs(longTermTrend.temperature.change) > 1.0 &&
+          !sensorTrends?.temperature?.nearBoundary
         ) {
           earlyWarnings.push(
             "Temperature has been declining steadily over the past 6 hours. If the trend continues, monitor feeding response closely and prepare to reduce rations if water falls below 26.0°C."
@@ -415,7 +416,8 @@ function recommendationFor(
         if (
           longTermTrend.dissolved_oxygen &&
           longTermTrend.dissolved_oxygen.direction === "falling" &&
-          Math.abs(longTermTrend.dissolved_oxygen.change) > 1.0
+          Math.abs(longTermTrend.dissolved_oxygen.change) > 1.0 &&
+          !sensorTrends?.dissolved_oxygen?.nearBoundary
         ) {
           earlyWarnings.push(
             "Dissolved Oxygen has been declining over the past 6 hours. Inspect aerator airflow and airstones early to keep oxygen comfortably above 5.0 mg/L."
@@ -424,7 +426,8 @@ function recommendationFor(
         if (
           longTermTrend.turbidity &&
           longTermTrend.turbidity.direction === "rising" &&
-          longTermTrend.turbidity.change > 10.0
+          longTermTrend.turbidity.change > 10.0 &&
+          !sensorTrends?.turbidity?.nearBoundary
         ) {
           earlyWarnings.push(
             "Turbidity has been rising over the past 6 hours. Check filter pads and inspect the trapond bottom for uneaten feed or waste buildup."

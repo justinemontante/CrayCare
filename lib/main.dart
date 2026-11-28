@@ -21,6 +21,7 @@ import 'services/tank_service.dart';
 import 'services/auth_service.dart';
 import 'services/home_widget_service.dart';
 import 'utils/smooth_page_route.dart';
+import 'widgets/animated_cray_logo.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 
 void main() {
@@ -54,9 +55,9 @@ class SplashScreen extends StatefulWidget {
 
 class _SplashScreenState extends State<SplashScreen>
     with SingleTickerProviderStateMixin {
-  double _displayedProgress = 0.0;
   double _targetProgress = 0.0;
   late AnimationController _animController;
+  late final Future<void> _minSplashFuture;
 
   static const _totalSteps = 10;
   int _currentStep = 0;
@@ -68,11 +69,7 @@ class _SplashScreenState extends State<SplashScreen>
       vsync: this,
       duration: const Duration(milliseconds: 500),
     );
-    _animController.addListener(() {
-      if (mounted) {
-        setState(() => _displayedProgress = _animController.value);
-      }
-    });
+    _minSplashFuture = Future.delayed(const Duration(milliseconds: 3150));
     _initServices();
   }
 
@@ -154,6 +151,19 @@ class _SplashScreenState extends State<SplashScreen>
     _checkAuthAndNavigate();
   }
 
+  Future<void> _exitTo(WidgetBuilder builder) async {
+    await _minSplashFuture;
+    if (!mounted) return;
+    _targetProgress = 1.0;
+    await _animController.animateTo(
+      1.0,
+      duration: const Duration(milliseconds: 250),
+      curve: Curves.easeOut,
+    );
+    if (!mounted) return;
+    Navigator.pushReplacement(context, splashExitPageRoute(builder));
+  }
+
   Future<void> _checkAuthAndNavigate() async {
     bool isOnline = false;
     final connectivity = ConnectivityService.instance;
@@ -172,10 +182,6 @@ class _SplashScreenState extends State<SplashScreen>
         debugPrint('[Splash] Connectivity check failed: $e\n$stack');
       }
     }
-
-    _targetProgress = 1.0;
-    if (mounted) setState(() => _displayedProgress = 1.0);
-    _animController.stop();
 
     try {
       User? currentUser = FirebaseAuth.instance.currentUser;
@@ -202,11 +208,7 @@ class _SplashScreenState extends State<SplashScreen>
             } catch (e, stack) {
               debugPrint('[Splash] prepare profile error: $e\n$stack');
               if (e is FirebaseAuthException && e.code == 'user-disabled') {
-                if (!mounted) return;
-                Navigator.pushReplacement(
-                  context,
-                  splashExitPageRoute((_) => const LoginScreen()),
-                );
+                await _exitTo((_) => const LoginScreen());
                 return;
               }
             }
@@ -214,43 +216,24 @@ class _SplashScreenState extends State<SplashScreen>
 
           if (!mounted) return;
           if (freshUser.emailVerified) {
-          Navigator.pushReplacement(
-            context,
-            splashExitPageRoute(
+            await _exitTo(
               (_) => MainShell(
                 initialProfile: initialProfile,
                 initialAdminData: initialAdminData,
               ),
-            ),
-          );
-        } else {
-          Navigator.pushReplacement(
-            context,
-            splashExitPageRoute((_) => const VerifyScreen()),
-          );
+            );
+          } else {
+            await _exitTo((_) => const VerifyScreen());
           }
         } else {
-          if (!mounted) return;
-          Navigator.pushReplacement(
-            context,
-            splashExitPageRoute((_) => const LoginScreen()),
-          );
+          await _exitTo((_) => const LoginScreen());
         }
       } else {
-        if (!mounted) return;
-        Navigator.pushReplacement(
-          context,
-          splashExitPageRoute((_) => const LoginScreen()),
-        );
+        await _exitTo((_) => const LoginScreen());
       }
     } catch (e) {
       debugPrint("SPLASH SCREEN MAIN ERROR: $e");
-
-      if (!mounted) return;
-      Navigator.pushReplacement(
-        context,
-        splashExitPageRoute((_) => const LoginScreen()),
-      );
+      await _exitTo((_) => const LoginScreen());
     }
   }
 
@@ -272,13 +255,13 @@ class _SplashScreenState extends State<SplashScreen>
               child: Column(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  Image.asset(
-                    'assets/images/logo.png',
-                    width: 150,
-                    height: 150,
-                    fit: BoxFit.contain,
+                  const AnimatedCrayLogo(
+                    size: 136,
+                    ringPadding: 40,
+                    startDelay: Duration(milliseconds: 700),
+                    fillDuration: Duration(milliseconds: 2200),
                   ),
-                  const SizedBox(height: 20),
+                  const SizedBox(height: 12),
                   const Row(
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
@@ -315,31 +298,39 @@ class _SplashScreenState extends State<SplashScreen>
               left: 0,
               right: 0,
               bottom: 60,
-              child: Column(
-                children: [
-                  Text(
-                    '${(_displayedProgress * 100).toInt()}%',
-                    textAlign: TextAlign.center,
-                    style: const TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w600,
-                      color: Color(0xFF1FA5A5),
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  Center(
-                    child: SizedBox(
-                      width: 200,
-                      child: LinearProgressIndicator(
-                        value: _displayedProgress,
-                        backgroundColor: const Color(0xFFE0E0E0),
-                        valueColor: const AlwaysStoppedAnimation(
-                          Color(0xFF1FA5A5),
+              child: RepaintBoundary(
+                child: AnimatedBuilder(
+                  animation: _animController,
+                  builder: (context, _) {
+                    final progress = _animController.value;
+                    return Column(
+                      children: [
+                        Text(
+                          '${(progress * 100).toInt()}%',
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                            color: Color(0xFF1FA5A5),
+                          ),
                         ),
-                      ),
-                    ),
-                  ),
-                ],
+                        const SizedBox(height: 12),
+                        Center(
+                          child: SizedBox(
+                            width: 200,
+                            child: LinearProgressIndicator(
+                              value: progress,
+                              backgroundColor: const Color(0xFFE0E0E0),
+                              valueColor: const AlwaysStoppedAnimation(
+                                Color(0xFF1FA5A5),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    );
+                  },
+                ),
               ),
             ),
           ],

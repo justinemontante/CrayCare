@@ -194,12 +194,6 @@ Table feeder_logs [note: 'Feeding lifecycle/audit logs at tanks/{tankId}/feeder_
   occurrence_at timestamp [note: 'Firestore Timestamp']
   trigger_source varchar [note: 'physical_button | schedule | manual_request']
   requested_grams decimal(8,2)
-  estimated_dispensed_grams decimal(8,2) [note: 'Servo-cycle estimate recorded for completed or forced feeding; not a measured hopper remainder']
-  amount_basis varchar [note: 'Basis for estimated_dispensed_grams; currently servo_cycle_estimate']
-  feed_level_before decimal(6,2)
-  feed_level_after decimal(6,2)
-  level_change_detected boolean
-  verification_note text [note: 'Optional warning when a completed cycle has no detectable feed-level decrease']
   logged_at timestamp [not null]
   Indexes {
     (tank_id, log_id) [pk]

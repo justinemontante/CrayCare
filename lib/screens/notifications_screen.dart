@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../theme/app_colors.dart';
 import '../services/notification_service.dart';
 import '../models/notification_item.dart';
+import '../widgets/animated_banner_bubbles.dart';
 
 class NotificationsScreen extends StatefulWidget {
   const NotificationsScreen({super.key});
@@ -70,17 +71,40 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
 
   Widget _buildKpiRow(NotificationService svc) {
     return Container(
-      padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
-      child: Row(
-        children: [
-          _buildKpiCard('Total Today', '${svc.todayCount}', AppColors.primary),
-          const SizedBox(width: 6),
-          _buildKpiCard('Unread', '${svc.unreadCount}', AppColors.warning),
-          const SizedBox(width: 6),
-          _buildKpiCard('Critical Today', '${svc.criticalCount}', AppColors.critical),
-          const SizedBox(width: 6),
-          _buildKpiCard('Reminders', '${svc.reminderCount}', AppColors.warningDark),
-        ],
+      margin: const EdgeInsets.fromLTRB(12, 12, 12, 0),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(16),
+        gradient: const LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [Color(0xFFF8FFFF), Color(0xFFF2FDFD), Color(0xFFE8FAFA), Color(0xFFDAF4F5)],
+        ),
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(16),
+        child: Stack(
+          children: [
+            Positioned.fill(
+              child: IgnorePointer(
+                child: RepaintBoundary(child: AnimatedBannerBubbles()),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(8, 10, 8, 10),
+              child: Row(
+                children: [
+                  _buildKpiCard('Total Today', '${svc.todayCount}', AppColors.primary),
+                  const SizedBox(width: 6),
+                  _buildKpiCard('Unread', '${svc.unreadCount}', AppColors.warning),
+                  const SizedBox(width: 6),
+                  _buildKpiCard('Critical Today', '${svc.criticalCount}', AppColors.critical),
+                  const SizedBox(width: 6),
+                  _buildKpiCard('Reminders', '${svc.reminderCount}', AppColors.warningDark),
+                ],
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
