@@ -7,6 +7,7 @@ import '../services/settings_service.dart';
 import '../services/sensor_service.dart';
 import '../widgets/analytics/analytics_charts.dart';
 import '../widgets/analytics/filter_selector.dart';
+import '../widgets/animated_banner_bubbles.dart';
 
 class AnalyticsScreen extends StatefulWidget {
   const AnalyticsScreen({super.key});
@@ -929,15 +930,20 @@ class AnalyticsScreenState extends State<AnalyticsScreen>
       clipBehavior: Clip.antiAlias,
       child: Stack(
         children: [
-          Positioned(
+          const Positioned.fill(
+            child: IgnorePointer(
+              child: AnimatedBannerBubbles(),
+            ),
+          ),
+          const Positioned(
             right: 0,
             bottom: 0,
             width: 150,
             height: 120,
-            child: Image.asset(
-              'assets/images/analytics_image.png',
-              fit: BoxFit.contain,
-              alignment: Alignment.bottomRight,
+            child: IgnorePointer(
+              child: AnimatedAnalyticsMagnify(
+                assetPath: 'assets/images/analytics_image.png',
+              ),
             ),
           ),
           Padding(

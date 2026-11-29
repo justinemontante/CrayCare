@@ -1903,7 +1903,30 @@ class FeederTab extends StatelessWidget {
                         child: Switch(
                           value: s.enabled,
                           activeTrackColor: AppColors.primary,
-                          onChanged: (val) => onToggleSchedule(index, val),
+                          onChanged: (val) {
+                            if (val) {
+                              final capError = _dailyScheduleCapError(
+                                ScheduleItem(
+                                  s.time,
+                                  s.ampm,
+                                  enabled: true,
+                                  grams: s.grams,
+                                  days: s.days,
+                                ),
+                                ignoreIndex: index,
+                              );
+                              if (capError != null) {
+                                ScaffoldMessenger.of(ctx).showSnackBar(
+                                  SnackBar(
+                                    content: Text(capError),
+                                    backgroundColor: AppColors.critical,
+                                  ),
+                                );
+                                return;
+                              }
+                            }
+                            onToggleSchedule(index, val);
+                          },
                         ),
                       ),
                     ),
@@ -2303,6 +2326,36 @@ class FeederTab extends StatelessWidget {
     );
   }
 
+  String? _dailyScheduleCapError(
+    ScheduleItem candidate, {
+    int? ignoreIndex,
+  }) {
+    if (!candidate.enabled) return null;
+    final rec = FeederRecommendation.compute();
+    if (!rec.hasData || rec.perFeedingGrams <= 0) return null;
+    final dailyCap = rec.perFeedingGrams * 2;
+    final candidateDays = candidate.days.padRight(7, '0');
+    double maxDayTotal = 0.0;
+    for (int d = 0; d < 7; d++) {
+      if (candidateDays[d] != '1') continue;
+      double dayTotal = candidate.grams ?? 0.0;
+      for (final e in schedules.asMap().entries) {
+        if (ignoreIndex != null && e.key == ignoreIndex) continue;
+        final s = e.value;
+        if (!s.enabled) continue;
+        final sDays = s.days.padRight(7, '0');
+        if (sDays[d] == '1') {
+          dayTotal += s.grams ?? 0.0;
+        }
+      }
+      if (dayTotal > maxDayTotal) maxDayTotal = dayTotal;
+    }
+    if (maxDayTotal > dailyCap) {
+      return 'Exceeds daily recommended ${dailyCap.round()} g (${maxDayTotal.round()} g scheduled)';
+    }
+    return null;
+  }
+
   void _showScheduleModal(
     BuildContext ctx, {
     int? index,
@@ -2362,6 +2415,24 @@ class FeederTab extends StatelessWidget {
                 gramsError = 'Enter a valid number';
               } else {
                 gramsError = validateFeederGrams(v);
+                if (gramsError == null && selectedDays.isNotEmpty) {
+                  final previewDays = String.fromCharCodes(
+                    List.generate(
+                      7,
+                      (i) => selectedDays.contains(i) ? 49 : 48,
+                    ),
+                  );
+                  gramsError = _dailyScheduleCapError(
+                    ScheduleItem(
+                      '12:00',
+                      'AM',
+                      enabled: existing?.enabled ?? true,
+                      grams: v,
+                      days: previewDays,
+                    ),
+                    ignoreIndex: isEdit ? index : null,
+                  );
+                }
               }
             }
 
@@ -2768,6 +2839,14 @@ class FeederTab extends StatelessWidget {
                                           conflict!,
                                         ),
                                   );
+                                  return;
+                                }
+                                final capError = _dailyScheduleCapError(
+                                  requested,
+                                  ignoreIndex: isEdit ? index : null,
+                                );
+                                if (capError != null) {
+                                  setSheetState(() => saveError = capError);
                                   return;
                                 }
                                 if (isEdit) {

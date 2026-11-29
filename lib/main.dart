@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -21,6 +22,7 @@ import 'services/tank_service.dart';
 import 'services/auth_service.dart';
 import 'services/home_widget_service.dart';
 import 'utils/smooth_page_route.dart';
+import 'widgets/animated_cray_logo.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 
 void main() {
@@ -53,10 +55,12 @@ class SplashScreen extends StatefulWidget {
 }
 
 class _SplashScreenState extends State<SplashScreen>
-    with SingleTickerProviderStateMixin {
-  double _displayedProgress = 0.0;
+    with TickerProviderStateMixin {
   double _targetProgress = 0.0;
   late AnimationController _animController;
+  late final AnimationController _brandIntroController;
+  late final AnimationController _brandLoopController;
+  late final Future<void> _minSplashFuture;
 
   static const _totalSteps = 10;
   int _currentStep = 0;
@@ -68,17 +72,23 @@ class _SplashScreenState extends State<SplashScreen>
       vsync: this,
       duration: const Duration(milliseconds: 500),
     );
-    _animController.addListener(() {
-      if (mounted) {
-        setState(() => _displayedProgress = _animController.value);
-      }
-    });
+    _brandIntroController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 2400),
+    )..forward();
+    _brandLoopController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 2600),
+    )..repeat();
+    _minSplashFuture = Future.delayed(const Duration(milliseconds: 3150));
     _initServices();
   }
 
   @override
   void dispose() {
     _animController.dispose();
+    _brandIntroController.dispose();
+    _brandLoopController.dispose();
     super.dispose();
   }
 
@@ -154,6 +164,19 @@ class _SplashScreenState extends State<SplashScreen>
     _checkAuthAndNavigate();
   }
 
+  Future<void> _exitTo(WidgetBuilder builder) async {
+    await _minSplashFuture;
+    if (!mounted) return;
+    _targetProgress = 1.0;
+    await _animController.animateTo(
+      1.0,
+      duration: const Duration(milliseconds: 250),
+      curve: Curves.easeOut,
+    );
+    if (!mounted) return;
+    Navigator.pushReplacement(context, splashExitPageRoute(builder));
+  }
+
   Future<void> _checkAuthAndNavigate() async {
     bool isOnline = false;
     final connectivity = ConnectivityService.instance;
@@ -172,10 +195,6 @@ class _SplashScreenState extends State<SplashScreen>
         debugPrint('[Splash] Connectivity check failed: $e\n$stack');
       }
     }
-
-    _targetProgress = 1.0;
-    if (mounted) setState(() => _displayedProgress = 1.0);
-    _animController.stop();
 
     try {
       User? currentUser = FirebaseAuth.instance.currentUser;
@@ -202,11 +221,7 @@ class _SplashScreenState extends State<SplashScreen>
             } catch (e, stack) {
               debugPrint('[Splash] prepare profile error: $e\n$stack');
               if (e is FirebaseAuthException && e.code == 'user-disabled') {
-                if (!mounted) return;
-                Navigator.pushReplacement(
-                  context,
-                  splashExitPageRoute((_) => const LoginScreen()),
-                );
+                await _exitTo((_) => const LoginScreen());
                 return;
               }
             }
@@ -214,44 +229,145 @@ class _SplashScreenState extends State<SplashScreen>
 
           if (!mounted) return;
           if (freshUser.emailVerified) {
-          Navigator.pushReplacement(
-            context,
-            splashExitPageRoute(
+            await _exitTo(
               (_) => MainShell(
                 initialProfile: initialProfile,
                 initialAdminData: initialAdminData,
               ),
-            ),
-          );
-        } else {
-          Navigator.pushReplacement(
-            context,
-            splashExitPageRoute((_) => const VerifyScreen()),
-          );
+            );
+          } else {
+            await _exitTo((_) => const VerifyScreen());
           }
         } else {
-          if (!mounted) return;
-          Navigator.pushReplacement(
-            context,
-            splashExitPageRoute((_) => const LoginScreen()),
-          );
+          await _exitTo((_) => const LoginScreen());
         }
       } else {
-        if (!mounted) return;
-        Navigator.pushReplacement(
-          context,
-          splashExitPageRoute((_) => const LoginScreen()),
-        );
+        await _exitTo((_) => const LoginScreen());
       }
     } catch (e) {
       debugPrint("SPLASH SCREEN MAIN ERROR: $e");
-
-      if (!mounted) return;
-      Navigator.pushReplacement(
-        context,
-        splashExitPageRoute((_) => const LoginScreen()),
-      );
+      await _exitTo((_) => const LoginScreen());
     }
+  }
+
+  Widget _buildAnimatedBrandTitle() {
+    const letters = ['C', 'r', 'a', 'y', 'C', 'a', 'r', 'e'];
+    return RepaintBoundary(
+      child: AnimatedBuilder(
+        animation: Listenable.merge([
+          _brandIntroController,
+          _brandLoopController,
+        ]),
+        builder: (context, _) {
+          final v = _brandIntroController.value;
+          final loopV = _brandLoopController.value;
+          final loopAngle = loopV * 2 * math.pi;
+
+          final lineT = Curves.easeOutCubic.transform(
+            ((v - 0.42) / 0.26).clamp(0.0, 1.0),
+          );
+          final linePulse = lineT >= 1.0 ? math.sin(loopAngle) * 5.0 : 0.0;
+
+          final tagT = ((v - 0.52) / 0.28).clamp(0.0, 1.0);
+          final tagOpacity = Curves.easeOut.transform(tagT);
+          final tagDy = 10.0 * (1.0 - Curves.easeOutCubic.transform(tagT));
+
+          // Periodic cyan-white glint sweep across the wordmark
+          final sheenWindow = loopV >= 0.18 && loopV <= 0.66 && v > 0.55;
+          final sheenT = sheenWindow
+              ? Curves.easeInOutCubic.transform((loopV - 0.18) / 0.48)
+              : 0.0;
+
+          Widget wordmark = Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            mainAxisSize: MainAxisSize.min,
+            children: List.generate(letters.length, (i) {
+              final start = 0.08 + i * 0.045;
+              final lt = ((v - start) / 0.24).clamp(0.0, 1.0);
+              final opacity = Curves.easeOut.transform(lt);
+              final popScale = 0.65 + 0.35 * Curves.easeOutBack.transform(lt);
+              final riseDy = 16.0 * (1.0 - Curves.easeOutCubic.transform(lt));
+              final waveBob = math.sin(loopAngle - i * 0.55) * 2.2 * opacity;
+
+              return Opacity(
+                opacity: opacity,
+                child: Transform.translate(
+                  offset: Offset(0, riseDy + waveBob),
+                  child: Transform.scale(
+                    scale: popScale,
+                    child: Text(
+                      letters[i],
+                      style: TextStyle(
+                        fontSize: 36,
+                        fontWeight: FontWeight.w800,
+                        color: i < 4
+                            ? const Color(0xFF0B3C49)
+                            : const Color(0xFF1FA5A5),
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            }),
+          );
+
+          if (sheenWindow) {
+            final center = -0.35 + sheenT * 1.7;
+            wordmark = ShaderMask(
+              blendMode: BlendMode.srcATop,
+              shaderCallback: (bounds) {
+                return LinearGradient(
+                  begin: Alignment(center - 0.28, -0.6),
+                  end: Alignment(center + 0.28, 0.6),
+                  colors: const [
+                    Color(0x00FFFFFF),
+                    Color(0xCC99F6E4),
+                    Color(0x00FFFFFF),
+                  ],
+                  stops: const [0.0, 0.5, 1.0],
+                ).createShader(bounds);
+              },
+              child: wordmark,
+            );
+          }
+
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              wordmark,
+              const SizedBox(height: 6),
+              Opacity(
+                opacity: lineT * 0.85,
+                child: Container(
+                  width: (58.0 * lineT + linePulse).clamp(0.0, 72.0),
+                  height: 3.0,
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(2),
+                    gradient: const LinearGradient(
+                      colors: [Color(0xFF0B3C49), Color(0xFF1FA5A5)],
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 7),
+              Opacity(
+                opacity: tagOpacity,
+                child: Transform.translate(
+                  offset: Offset(0, tagDy),
+                  child: Text(
+                    'Better Care, Better Crayfish',
+                    style: TextStyle(
+                      fontSize: 14,
+                      color: const Color(0xFF0B3C49).withValues(alpha: 0.8),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          );
+        },
+      ),
+    );
   }
 
   @override
@@ -272,42 +388,14 @@ class _SplashScreenState extends State<SplashScreen>
               child: Column(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  Image.asset(
-                    'assets/images/logo.png',
-                    width: 150,
-                    height: 150,
-                    fit: BoxFit.contain,
+                  const AnimatedCrayLogo(
+                    size: 136,
+                    ringPadding: 40,
+                    startDelay: Duration(milliseconds: 150),
+                    fillDuration: Duration(milliseconds: 2400),
                   ),
-                  const SizedBox(height: 20),
-                  const Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Text(
-                        'Cray',
-                        style: TextStyle(
-                          fontSize: 36,
-                          fontWeight: FontWeight.w800,
-                          color: Color(0xFF0B3C49),
-                        ),
-                      ),
-                      Text(
-                        'Care',
-                        style: TextStyle(
-                          fontSize: 36,
-                          fontWeight: FontWeight.w800,
-                          color: Color(0xFF1FA5A5),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    'Better Care, Better Crayfish',
-                    style: TextStyle(
-                      fontSize: 14,
-                      color: Color(0xFF0B3C49).withValues(alpha: 0.8),
-                    ),
-                  ),
+                  const SizedBox(height: 12),
+                  _buildAnimatedBrandTitle(),
                 ],
               ),
             ),
@@ -315,31 +403,39 @@ class _SplashScreenState extends State<SplashScreen>
               left: 0,
               right: 0,
               bottom: 60,
-              child: Column(
-                children: [
-                  Text(
-                    '${(_displayedProgress * 100).toInt()}%',
-                    textAlign: TextAlign.center,
-                    style: const TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w600,
-                      color: Color(0xFF1FA5A5),
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  Center(
-                    child: SizedBox(
-                      width: 200,
-                      child: LinearProgressIndicator(
-                        value: _displayedProgress,
-                        backgroundColor: const Color(0xFFE0E0E0),
-                        valueColor: const AlwaysStoppedAnimation(
-                          Color(0xFF1FA5A5),
+              child: RepaintBoundary(
+                child: AnimatedBuilder(
+                  animation: _animController,
+                  builder: (context, _) {
+                    final progress = _animController.value;
+                    return Column(
+                      children: [
+                        Text(
+                          '${(progress * 100).toInt()}%',
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                            color: Color(0xFF1FA5A5),
+                          ),
                         ),
-                      ),
-                    ),
-                  ),
-                ],
+                        const SizedBox(height: 12),
+                        Center(
+                          child: SizedBox(
+                            width: 200,
+                            child: LinearProgressIndicator(
+                              value: progress,
+                              backgroundColor: const Color(0xFFE0E0E0),
+                              valueColor: const AlwaysStoppedAnimation(
+                                Color(0xFF1FA5A5),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    );
+                  },
+                ),
               ),
             ),
           ],
