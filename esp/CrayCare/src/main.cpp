@@ -6007,6 +6007,29 @@ void loop() {
       }
       cmd = "";
     }
+    if (cmd == "timesync" || cmd == "sync_time") {
+      if (WiFi.status() != WL_CONNECTED) {
+        Serial.println("[TIME] Cannot sync: Wi-Fi not connected.");
+      } else {
+        Serial.println("[TIME] Forcing NTP time sync...");
+        initTime();
+        time_t nt;
+        time(&nt);
+        if (nt > 1700000000) {
+          ntpEverSynced = true;
+          if (feederBootEpoch == 0) feederBootEpoch = nt;
+          lastNtpSyncMs = millis();
+          struct tm ti;
+          localtime_r(&nt, &ti);
+          Serial.printf("[TIME] Forced sync OK: %04d-%02d-%02d %02d:%02d:%02d (Manila)\n",
+                        ti.tm_year + 1900, ti.tm_mon + 1, ti.tm_mday,
+                        ti.tm_hour, ti.tm_min, ti.tm_sec);
+        } else {
+          Serial.println("[TIME] Forced sync failed; check internet / NTP.");
+        }
+      }
+      cmd = "";
+    }
     if (cmd == "tempoffset" || cmd.startsWith("tempoffset ") ||
         cmd.startsWith("set_temp_offset ") || cmd.startsWith("cal_temp_offset ")) {
       String offsetText = "";
@@ -7703,7 +7726,21 @@ void checkScheduledFeed() {
 
   time_t now;
   time(&now);
-  if (now < 1700000000) return;
+  if (now < 1700000000) {
+    static unsigned long lastForcedSchedNtpMs = 0;
+    if (WiFi.status() == WL_CONNECTED && millis() - lastForcedSchedNtpMs >= 30000UL) {
+      lastForcedSchedNtpMs = millis();
+      Serial.println("[FEEDER] Clock not synced; forcing NTP sync for scheduled feeding...");
+      initTime();
+      time(&now);
+      if (now >= 1700000000) {
+        ntpEverSynced = true;
+        if (feederBootEpoch == 0) feederBootEpoch = now;
+        lastNtpSyncMs = millis();
+      }
+    }
+    if (now < 1700000000) return;
+  }
   struct tm timeinfo;
   localtime_r(&now, &timeinfo);
 
@@ -7833,9 +7870,13 @@ void startFeed(String source, float grams, String commandId, long long issuedAtM
   // Persist sequence identity first, but do not reserve the scheduled minute
   // until its interrupted/failed outcome is durable.
   if (!saveFeederState()) {
-    feederStatus = "blocked";
-    Serial.println("[FEEDER] Cannot reserve execution; refusing to dispense");
-    return;
+    if (localOnsite || source == "scheduled") {
+      Serial.println("[FEEDER] Warning: NVS state save failed; proceeding anyway");
+    } else {
+      feederStatus = "blocked";
+      Serial.println("[FEEDER] Cannot reserve execution; refusing to dispense");
+      return;
+    }
   }
   if (!commandId.isEmpty()) {
     // NVS provides the durable at-most-once marker for cloud Feed Now. This
@@ -7855,8 +7896,9 @@ void startFeed(String source, float grams, String commandId, long long issuedAtM
                   "failed", grams, -1, -1);
     feederWritingIntent = false;
     if (!hasPendingFeederRecovery(feederEventKey)) {
-      if (localOnsite) {
-        Serial.println("[FEEDER] Warning: recovery marker skipped (NVS/FS full); proceeding with onsite feed");
+      if (localOnsite || source == "scheduled") {
+        Serial.printf("[FEEDER] Warning: recovery marker skipped (NVS/FS full); proceeding with %s feed\n",
+                      source.c_str());
       } else {
         feederStatus = "blocked";
         feederStatusReason = "Cannot persist feed recovery marker";
@@ -7868,7 +7910,7 @@ void startFeed(String source, float grams, String commandId, long long issuedAtM
   }
   if (source == "scheduled") {
     feederLastScheduledMinute = feederOccurrenceEpoch / 60;
-    if (!saveFeederState()) return; // Recovery retains and reserves the intent.
+    saveFeederState(); // Best-effort NVS persist; never abort a due schedule if NVS is full.
   }
   if (!commandId.isEmpty()) {
     const String path = "tanks/" + currentTankId + "/feeder_commands/" + commandId;
