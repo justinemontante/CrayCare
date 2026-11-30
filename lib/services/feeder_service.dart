@@ -119,6 +119,7 @@ class FeederService extends ChangeNotifier {
   String _totalsDayKey = '';
   double _estimatedConsumptionToday = 0;
   int _completedFeedingsToday = 0;
+  double? _lastSyncedDailyCapGrams;
 
   bool _isRunning = false;
   DateTime? _manualRequestPendingUntil;
@@ -190,6 +191,7 @@ class FeederService extends ChangeNotifier {
     _legacyTodayLogDocs.clear();
     _estimatedConsumptionToday = 0;
     _completedFeedingsToday = 0;
+    _lastSyncedDailyCapGrams = null;
     notifyListeners();
     final start = DateTime.utc(
       now.year,
@@ -364,6 +366,28 @@ class FeederService extends ChangeNotifier {
 
   bool canFeedNow({double? grams}) => feedSafetyIssue(grams: grams).isEmpty;
 
+  /// Syncs the biomass-derived daily feeding cap to `tanks/{tankId}/feeder/config`
+  /// so the ESP32 enforces the same daily cap for onsite and scheduled feeds.
+  Future<void> syncDailyCapConfig(double dailyCapGrams) async {
+    if (!dailyCapGrams.isFinite || dailyCapGrams < 0 || dailyCapGrams > 2000) {
+      return;
+    }
+    final normalized = dailyCapGrams.roundToDouble();
+    if (_lastSyncedDailyCapGrams == normalized) return;
+    final tankDoc = _tankDoc();
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (tankDoc == null || uid == null || uid != _tankId) return;
+    _lastSyncedDailyCapGrams = normalized;
+    try {
+      await tankDoc.collection('feeder').doc('config').set({
+        'daily_cap_grams': normalized,
+        'updated_at': FieldValue.serverTimestamp(),
+      });
+    } catch (e) {
+      debugPrint('[FeederService] syncDailyCapConfig skipped: $e');
+    }
+  }
+
   void _onReconnect() {
     debugPrint('[FeederService] Internet reconnected — refreshing listeners');
     if (FirebaseAuth.instance.currentUser != null) {
@@ -386,6 +410,7 @@ class FeederService extends ChangeNotifier {
     _totalsDayKey = '';
     _estimatedConsumptionToday = 0;
     _completedFeedingsToday = 0;
+    _lastSyncedDailyCapGrams = null;
     _statusSub = null;
     _schedulesSub = null;
     _logsSub = null;

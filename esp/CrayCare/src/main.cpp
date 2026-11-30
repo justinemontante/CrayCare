@@ -1017,6 +1017,11 @@ String feederCoverScheduleTime = "";
 unsigned long long feederCoverOccurrenceMs = 0;
 bool feederWritingIntent = false;
 bool feederConfigReady = false;
+float feederDailyCapGrams = 0.0f;        // 0 = disabled; >0 = daily biomass cap in grams
+float feederDailyDispensedGrams = 0.0f;  // grams dispensed on feederDailyDayKey
+int feederDailyDayKey = 0;               // YYYYMMDD in local Manila time
+bool saveFeederState();
+void rolloverFeederDailyTotals(time_t now);
 
 // Firestore integerValue is textual. Avoid 32-bit unsigned-long overflow
 // when sending epoch milliseconds from the ESP32.
@@ -3276,6 +3281,27 @@ bool syncWaterLevelConfig() {
   return true;
 }
 
+bool syncFeederDailyCapConfig() {
+  String path = String("tanks/") + currentTankId + "/feeder/config";
+  if (!firestoreGetDoc(path.c_str())) return false;
+  FirebaseJson doc;
+  doc.setJsonData(fbdo.payload());
+  float cap = feederDailyCapGrams;
+  bool gotCap = readConfigFloatPath(
+    doc, "fields/daily_cap_grams/doubleValue", cap, 0.0f, 2000.0f);
+  if (!gotCap) {
+    gotCap = readConfigFloatPath(
+      doc, "fields/daily_cap_grams/integerValue", cap, 0.0f, 2000.0f);
+  }
+  if (!gotCap) return false;
+  if (fabsf(cap - feederDailyCapGrams) >= 0.01f) {
+    feederDailyCapGrams = cap;
+    saveFeederState();
+    Serial.printf("[CONFIG] Synced daily feeding cap: %.0f g/day\n", feederDailyCapGrams);
+  }
+  return true;
+}
+
 // Thresholds are owned by the currently assigned tank. The tank ID is a
 // cached credential refreshed by the assignment block in loop(), never here.
 void syncConfigFromFirebase() {
@@ -3292,6 +3318,7 @@ void syncConfigFromFirebase() {
   changed &= syncTankRange("ph_level",          phCriticalLow,         phCriticalHigh,          0.0,   14.0);
   changed &= syncWaterLevelConfig();
   changed &= syncFeedLevelConfig();
+  syncFeederDailyCapConfig();
   // Keep a known-good same-tank configuration through temporary outages, but
   // require a complete fresh sync after startup or assignment changes.
   if (changed) feederConfigReady = true;
@@ -5672,6 +5699,31 @@ void loop() {
         Serial.println("[TIME] Manual NTP sync failed (offline?)");
       }
     }
+    if (cmd.startsWith("dailycap")) {
+      String arg = cmd.substring(8);
+      arg.trim();
+      time_t nowCap;
+      time(&nowCap);
+      rolloverFeederDailyTotals(nowCap);
+      if (arg.isEmpty() || arg == "status") {
+        float rem = max(0.0f, feederDailyCapGrams - feederDailyDispensedGrams);
+        Serial.printf("[FEEDER] Daily cap: %.0f g/day | Used today: %.0f g | Remaining: %.0f g (day=%d)\n",
+                      feederDailyCapGrams, feederDailyDispensedGrams, rem, feederDailyDayKey);
+      } else if (arg == "reset") {
+        feederDailyDispensedGrams = 0.0f;
+        saveFeederState();
+        Serial.println("[FEEDER] Daily dispensed counter reset to 0 g");
+      } else {
+        float newCap = arg.toFloat();
+        if (isfinite(newCap) && newCap >= 0.0f && newCap <= 2000.0f) {
+          feederDailyCapGrams = newCap;
+          saveFeederState();
+          Serial.printf("[FEEDER] Daily cap set to %.0f g/day\n", feederDailyCapGrams);
+        } else {
+          Serial.println("[FEEDER] Invalid dailycap. Use: dailycap <0..2000 | status | reset>");
+        }
+      }
+    }
     if (cmd == "FEED") {
       startFeed("manual");
       if (feederRunState != FEEDER_IDLE) return;
@@ -7029,6 +7081,9 @@ bool saveFeederState() {
   const bool minuteSaved = prefs.putULong("lastSchedMin", feederLastScheduledMinute) == sizeof(uint32_t);
   prefs.putULong("lastComplete", feederLastCompletedEpoch);
   const bool sequenceSaved = prefs.putULong("eventSeq", feederEventSequence) == sizeof(uint32_t);
+  prefs.putFloat("dailyCap", feederDailyCapGrams);
+  prefs.putFloat("dailyUsed", feederDailyDispensedGrams);
+  prefs.putInt("dailyDay", feederDailyDayKey);
   prefs.end();
   return minuteSaved && sequenceSaved;
 }
@@ -7044,13 +7099,28 @@ void loadFeederState() {
   prefs.begin("feederstate", true);
   feederEventSequence = prefs.getULong("eventSeq", 0);
   feederLastScheduledMinute = prefs.getULong("lastSchedMin", 0);
+  if (prefs.isKey("dailyCap")) {
+    float savedCap = prefs.getFloat("dailyCap", 0.0f);
+    if (isfinite(savedCap) && savedCap >= 0.0f && savedCap <= 2000.0f) {
+      feederDailyCapGrams = savedCap;
+    }
+  }
   if (!currentTankId.isEmpty() && readOptionalFeederStateString("tank") == currentTankId) {
     feederDispenseCount = prefs.getInt("dispenseCount", 0);
     feederLastCompletedEpoch = prefs.getULong("lastComplete", 0);
+    if (prefs.isKey("dailyUsed")) {
+      float savedUsed = prefs.getFloat("dailyUsed", 0.0f);
+      if (isfinite(savedUsed) && savedUsed >= 0.0f) feederDailyDispensedGrams = savedUsed;
+    }
+    feederDailyDayKey = prefs.getInt("dailyDay", 0);
   }
   prefs.end();
   if (feederDispenseCount > 0) {
     Serial.printf("[FEEDER] Restored dispense count: %d\n", feederDispenseCount);
+  }
+  if (feederDailyCapGrams > 0.0f) {
+    Serial.printf("[FEEDER] Daily cap: %.0f g/day | Today used: %.0f g (day=%d)\n",
+                  feederDailyCapGrams, feederDailyDispensedGrams, feederDailyDayKey);
   }
 }
 
@@ -7576,6 +7646,21 @@ bool feedBlockBypassable(const String& reason) {
   return reason.startsWith("automatic feeding is due at");
 }
 
+int currentFeederDayKey(time_t now) {
+  if (now < 1700000000) return 0;
+  struct tm localTm;
+  localtime_r(&now, &localTm);
+  return (localTm.tm_year + 1900) * 10000 + (localTm.tm_mon + 1) * 100 + localTm.tm_mday;
+}
+
+void rolloverFeederDailyTotals(time_t now) {
+  const int dayKey = currentFeederDayKey(now);
+  if (dayKey > 0 && dayKey != feederDailyDayKey) {
+    feederDailyDayKey = dayKey;
+    feederDailyDispensedGrams = 0.0f;
+  }
+}
+
 String waterQualityWarningText() {
   String warning;
   auto appendWarning = [&warning](const String& item) {
@@ -7945,6 +8030,19 @@ void startFeed(String source, float grams, String commandId, long long issuedAtM
   if (!isfinite(grams) || grams < 1 || grams > 200 || roundf(grams) != grams) {
     blockedReason = "unsupported amount; use 1-200 whole grams";
   }
+  rolloverFeederDailyTotals(checkedAt);
+  if (blockedReason.isEmpty() && feederDailyCapGrams > 0.0f) {
+    if (feederDailyDispensedGrams >= feederDailyCapGrams) {
+      blockedReason = "daily feeding limit reached (" +
+                      String((int)roundf(feederDailyDispensedGrams)) + "/" +
+                      String((int)roundf(feederDailyCapGrams)) + "g)";
+    } else if (feederDailyDispensedGrams + grams > feederDailyCapGrams) {
+      blockedReason = "exceeds daily feeding limit (" +
+                      String((int)roundf(feederDailyDispensedGrams)) + "+" +
+                      String((int)roundf(grams)) + " > " +
+                      String((int)roundf(feederDailyCapGrams)) + "g)";
+    }
+  }
   String nearbySchedule;
   if (blockedReason.length() == 0 && (source == "manual" || source == "onsite") &&
       manualFeedConflictsWithSchedule(checkedAt, nearbySchedule)) {
@@ -8133,6 +8231,8 @@ void processFeederTick() {
       time_t completedAt;
       time(&completedAt);
       feederLastCompletedEpoch = completedAt;
+      rolloverFeederDailyTotals(completedAt);
+      feederDailyDispensedGrams += feederRequestedGrams;
       feederDoneShowMs = millis() + 5000;  // LCD feeding-complete banner
       saveFeederState();
 

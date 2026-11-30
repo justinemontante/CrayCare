@@ -4,6 +4,7 @@ import '../../theme/app_colors.dart';
 import '../../models/control_types.dart';
 import '../../utils/snackbar_helper.dart';
 import '../../services/tank_service.dart';
+import '../../services/feeder_service.dart';
 import '../../utils/feeding_progress.dart';
 
 class FeederRecommendation {
@@ -114,6 +115,9 @@ class FeederTab extends StatelessWidget {
       listenable: TankService.instance,
       builder: (context, _) {
         final rec = FeederRecommendation.compute();
+        if (rec.hasData && rec.dailyRationGrams > 0) {
+          FeederService.instance.syncDailyCapConfig(rec.dailyRationGrams);
+        }
         final batch = TankService.instance.selectedBatch;
         DateTime? batchStart;
         DateTime? batchEndExclusive;

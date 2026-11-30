@@ -293,7 +293,12 @@ service cloud.firestore {
       match /feeder/{doc} {
         allow read: if isTankOwner(tankId) || canAccessOwnCanonicalTank(tankId) || isAssignedEsp(tankId);
         allow create: if doc != 'schedule_guard' && (isTankOwner(tankId) || isAdmin() || isAssignedEsp(tankId));
-        allow update: if doc != 'schedule_guard' && isAssignedEsp(tankId);
+        allow update: if (doc != 'schedule_guard' && isAssignedEsp(tankId)) ||
+          (doc == 'config' && isTankOwner(tankId) &&
+            request.resource.data.keys().hasOnly(['daily_cap_grams', 'updated_at']) &&
+            request.resource.data.daily_cap_grams is number &&
+            request.resource.data.daily_cap_grams >= 0 &&
+            request.resource.data.daily_cap_grams <= 2000);
         allow delete: if false;
       }
       match /feeder_schedules/{scheduleId} {
