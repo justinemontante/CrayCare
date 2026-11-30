@@ -8,6 +8,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../theme/app_colors.dart';
 import '../services/notification_service.dart';
 import '../services/connectivity_service.dart';
+import '../services/sensor_service.dart';
 import '../services/auth_service.dart';
 import 'login_screen.dart';
 import 'dashboard_screen.dart';
@@ -17,6 +18,7 @@ import 'production_screen.dart';
 import 'notifications_screen.dart';
 import 'settings_screen.dart';
 import 'admin_screen.dart';
+import '../widgets/common/aqua_dashboard_curtain.dart';
 import '../widgets/common/dashboard_skeleton.dart';
 
 class MainShell extends StatefulWidget {
@@ -41,6 +43,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   ImageProvider<Object>? _photoImage;
   bool _isAdmin = false;
   bool _roleLoaded = false;
+  bool _showIntroCurtain = true;
+  int _curtainSessionId = 0;
+  DateTime? _backgroundedAt;
+  static const _resumeCurtainThreshold = Duration(seconds: 15);
   bool _handlingDisabledAccount = false;
   bool _notificationPromptCheckStarted = false;
   bool _connectivityWasOnline = true;
@@ -86,6 +92,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     _ownerScreens = [
       DashboardScreen(
         key: _dashboardKey,
+        deferEntrance: true,
         onViewGraph: _goToAnalytics,
         onNavigate: _selectOwnerTab,
         onTankTab: (tab) {
@@ -135,6 +142,13 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _isAppForeground = true;
+      final awayDuration = _backgroundedAt == null
+          ? Duration.zero
+          : DateTime.now().difference(_backgroundedAt!);
+      _backgroundedAt = null;
+      final shouldShowResumeCurtain =
+          awayDuration >= _resumeCurtainThreshold && _roleLoaded;
+
       // Start a fresh foreground outage window. If connectivity changed while
       // the app was away, don't flash a "Connected" toast on returning.
       _hadOfflineWhileForeground = !ConnectivityService.instance.isOnline;
@@ -147,7 +161,14 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         setState(() {
           _checkingConnectivityOnResume = true;
           _showConnectedMessage = false;
+          if (shouldShowResumeCurtain) {
+            _curtainSessionId++;
+            _showIntroCurtain = true;
+          }
         });
+      }
+      if (shouldShowResumeCurtain && !_isAdmin) {
+        unawaited(SensorService.instance.refresh());
       }
       // Hide any stale status until this fresh connectivity probe completes.
       unawaited(_checkConnectivityAfterResume(checkToken));
@@ -155,6 +176,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.detached) {
       _isAppForeground = false;
+      _backgroundedAt ??= DateTime.now();
       _connectivityResumeCheckToken++;
       _checkingConnectivityOnResume = false;
       _hadOfflineWhileForeground = false;
@@ -259,7 +281,12 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   }
 
   Future<void> _maybeShowNotificationPermissionPrompt() async {
-    if (_notificationPromptCheckStarted || !_roleLoaded || _isAdmin) return;
+    if (_showIntroCurtain ||
+        _notificationPromptCheckStarted ||
+        !_roleLoaded ||
+        _isAdmin) {
+      return;
+    }
     _notificationPromptCheckStarted = true;
 
     final user = FirebaseAuth.instance.currentUser;
@@ -342,7 +369,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   Widget build(BuildContext context) {
     final photoImage = _photoImage;
 
-    return AnimatedSwitcher(
+    final shellContent = AnimatedSwitcher(
       duration: const Duration(milliseconds: 500),
       switchInCurve: Curves.easeOutCubic,
       switchOutCurve: Curves.easeInCubic,
@@ -372,6 +399,30 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                 ],
               ),
             ),
+    );
+
+    if (!_showIntroCurtain) return shellContent;
+
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        shellContent,
+        AquaDashboardCurtain(
+          key: ValueKey<int>(_curtainSessionId),
+          isRoleLoaded: _roleLoaded,
+          isAdmin: _isAdmin,
+          onRevealStart: () {
+            _dashboardKey.currentState?.playEntranceAnimation(
+              replay: _curtainSessionId > 0,
+            );
+          },
+          onCompleted: () {
+            if (!mounted) return;
+            setState(() => _showIntroCurtain = false);
+            unawaited(_maybeShowNotificationPermissionPrompt());
+          },
+        ),
+      ],
     );
   }
 

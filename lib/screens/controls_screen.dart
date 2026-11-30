@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import '../theme/app_colors.dart';
@@ -249,9 +250,9 @@ class ControlsScreenState extends State<ControlsScreen> {
           (_feedState == _FeedState.waiting ||
               _feedState == _FeedState.dispensing)) {
         _dispenseTimer?.cancel();
-        _feedState = outcome == 'completed'
-            ? _FeedState.done
-            : _FeedState.failed;
+        final completed = outcome == 'completed';
+        _feedState = completed ? _FeedState.done : _FeedState.failed;
+        if (completed) unawaited(HapticFeedback.mediumImpact());
         _feedNotice = outcome == 'skipped_insufficient'
             ? 'Skipped: feed level is critical. Refill the hopper before feeding.'
             : outcome == 'blocked'
@@ -261,17 +262,22 @@ class ControlsScreenState extends State<ControlsScreen> {
                   : 'The feeder blocked this request. Check feeding history.')
             : 'Feeding could not be confirmed. Check feeding history before retrying.';
         _feedTimer?.cancel();
-        _feedTimer = Timer(const Duration(seconds: 4), () {
-          _updateState(() {
-            _feedState = _FeedState.hidden;
-            _manualFeedInitiated = false;
-            _activeCommandId = null;
-          });
-        });
+        _feedTimer = Timer(
+          Duration(milliseconds: completed ? 1850 : 3800),
+          () {
+            _updateState(() {
+              _feedState = _FeedState.hidden;
+              _manualFeedInitiated = false;
+              _activeCommandId = null;
+              _activeFeedGrams = null;
+            });
+          },
+        );
       } else if (svc.statusCommandId == _activeCommandId &&
           isRunning &&
           _feedState == _FeedState.waiting) {
         _feedState = _FeedState.dispensing;
+        unawaited(HapticFeedback.lightImpact());
       }
       _wasRunning = isRunning;
       _lastDispenseCount = svc.dispenseCount;
@@ -325,11 +331,13 @@ class ControlsScreenState extends State<ControlsScreen> {
       if (_feedState == _FeedState.dispensing) {
         _dispenseTimer?.cancel();
         _feedState = _FeedState.done;
+        unawaited(HapticFeedback.mediumImpact());
         _feedTimer?.cancel();
-        _feedTimer = Timer(const Duration(milliseconds: 1500), () {
+        _feedTimer = Timer(const Duration(milliseconds: 1850), () {
           _updateState(() {
             _feedState = _FeedState.hidden;
             _manualFeedInitiated = false;
+            _activeFeedGrams = null;
           });
         });
       }
@@ -965,138 +973,113 @@ class ControlsScreenState extends State<ControlsScreen> {
               ),
             ],
           ),
-          if (_feedState != _FeedState.hidden) _buildFeedOverlay(),
+          Positioned.fill(
+            child: AnimatedSwitcher(
+              duration: const Duration(milliseconds: 240),
+              switchInCurve: Curves.easeOutCubic,
+              switchOutCurve: Curves.easeInCubic,
+              child: _feedState == _FeedState.hidden
+                  ? const SizedBox.shrink(key: ValueKey('feed-overlay-hidden'))
+                  : _buildFeedOverlay(),
+            ),
+          ),
         ],
       ),
     );
+  }
+
+  double? _resolveOverlayFeedGrams(bool isScheduled) {
+    if (_activeFeedGrams != null && _activeFeedGrams! > 0) {
+      return _activeFeedGrams;
+    }
+    if (!isScheduled) return null;
+    final now = _manilaNow();
+    for (final s in FeederService.instance.schedules) {
+      if (!s.enabled) continue;
+      int h = int.tryParse(s.time.split(':')[0]) ?? 6;
+      final m = int.tryParse(s.time.split(':')[1]) ?? 0;
+      if (s.ampm == 'PM' && h != 12) h += 12;
+      if (s.ampm == 'AM' && h == 12) h = 0;
+      final scheduleDt = DateTime(now.year, now.month, now.day, h, m);
+      final g = s.grams;
+      if (now.difference(scheduleDt).inMinutes.abs() <= 3 &&
+          g != null &&
+          g > 0) {
+        return g;
+      }
+    }
+    return null;
   }
 
   Widget _buildFeedOverlay() {
     final isFailed = _feedState == _FeedState.failed;
     final isDone = _feedState == _FeedState.done;
     final isDispensing = _feedState == _FeedState.dispensing;
-    final triggerSource = FeederService.instance.triggerSource.trim().toLowerCase();
+    final isWaiting = _feedState == _FeedState.waiting;
+    final triggerSource = FeederService.instance.triggerSource
+        .trim()
+        .toLowerCase();
     final isOnsite = !_manualFeedInitiated && triggerSource == 'onsite';
     final isScheduled = !_manualFeedInitiated && triggerSource != 'onsite';
 
-    final (
-      String title,
-      String subtitle,
-      IconData icon,
-      Color iconColor,
-    ) = switch ((isFailed, isDone, isDispensing, isOnsite, isScheduled)) {
-      (true, _, _, _, _) => (
-        'Feeding update',
-        _feedNotice,
-        Icons.error_outline_rounded,
-        AppColors.critical,
-      ),
+    final (String modeLabel, IconData modeIcon) = isOnsite
+        ? ('Onsite Button', Icons.touch_app_rounded)
+        : isScheduled
+        ? ('Scheduled Feed', Icons.event_repeat_rounded)
+        : ('Manual Feed', Icons.bolt_rounded);
+
+    final (String title, String subtitle) = switch ((
+      isFailed,
+      isDone,
+      isDispensing,
+      isOnsite,
+      isScheduled,
+    )) {
+      (true, _, _, _, _) => ('Feeding Update', _feedNotice),
       (_, true, _, true, _) => (
         'Onsite Feed Complete!',
-        'Feed has been dispensed via physical button.',
-        Icons.check_circle_rounded,
-        AppColors.success,
+        'Feed pellets have been scattered into your tank.',
       ),
       (_, true, _, _, true) => (
-        'Feed Complete!',
-        'Scheduled feed has been dispensed.',
-        Icons.check_circle_rounded,
-        AppColors.success,
+        'Scheduled Feed Complete!',
+        'Scheduled feed ration has been dispensed into the tank.',
       ),
       (_, true, _, false, false) => (
-        'Done!',
-        'Feed has been dispensed successfully.',
-        Icons.check_circle_rounded,
-        AppColors.success,
+        'Feed Complete!',
+        'Feed pellets have been dispensed into your tank.',
       ),
       (_, _, true, true, _) => (
         'Onsite Feeding...',
-        'Dispensing via physical button.',
-        Icons.touch_app_rounded,
-        AppColors.primary,
+        'Blower is scattering feed pellets via physical button.',
       ),
       (_, _, true, _, true) => (
-        'Auto-feeding...',
-        'Scheduled feed in progress.',
-        Icons.schedule,
-        AppColors.primary,
+        'Auto-Feeding...',
+        'Blower is scattering your scheduled feed ration.',
       ),
       (_, _, true, false, false) => (
-        'Dispensing...',
-        'Please wait while the feeder is running.',
-        Icons.schedule,
-        AppColors.primary,
+        'Dispensing Feed...',
+        'Blower is scattering pellets across the tank.',
       ),
       _ => (
-        'Waiting for feeder',
-        'Waiting for the feeder to check this request.',
-        Icons.schedule,
-        AppColors.primary,
+        'Connecting to Feeder...',
+        'Sending dispense command and verifying hopper safety.',
       ),
     };
 
-    return Positioned(
-      top: 0,
-      left: 0,
-      right: 0,
-      bottom: 0,
-      child: Material(
-        color: Colors.black26,
-        child: Center(
-          child: Container(
-            margin: const EdgeInsets.symmetric(horizontal: 48),
-            padding: EdgeInsets.symmetric(
-              vertical: isDispensing ? 26 : 32,
-              horizontal: 24,
-            ),
-            decoration: BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(20),
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (isDispensing)
-                  const SizedBox(
-                    width: double.infinity,
-                    height: 92,
-                    child: DispensingBlowerAnimation(),
-                  )
-                else
-                  Container(
-                    padding: const EdgeInsets.all(16),
-                    decoration: BoxDecoration(
-                      color: isFailed
-                          ? AppColors.critical.withValues(alpha: 0.12)
-                          : isDone
-                          ? AppColors.success.withValues(alpha: 0.12)
-                          : AppColors.primary.withValues(alpha: 0.12),
-                      shape: BoxShape.circle,
-                    ),
-                    child: Icon(icon, color: iconColor, size: 48),
-                  ),
-                const SizedBox(height: 20),
-                Text(
-                  title,
-                  style: const TextStyle(
-                    fontSize: 18,
-                    fontWeight: FontWeight.w800,
-                    color: AppColors.dark,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  subtitle,
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    fontSize: 13,
-                    color: AppColors.dark.withValues(alpha: 0.6),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
+    return Material(
+      key: const ValueKey('feed-overlay-visible'),
+      type: MaterialType.transparency,
+      child: FeederDispenseModal(
+        stageKey: '${_feedState.name}_${isOnsite}_$isScheduled',
+        isWaiting: isWaiting,
+        isDispensing: isDispensing,
+        isDone: isDone,
+        isFailed: isFailed,
+        modeLabel: modeLabel,
+        modeIcon: modeIcon,
+        grams: _resolveOverlayFeedGrams(isScheduled),
+        title: title,
+        subtitle: subtitle,
       ),
     );
   }

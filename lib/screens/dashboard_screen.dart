@@ -7,6 +7,7 @@ import '../theme/app_colors.dart';
 import '../widgets/section_label.dart';
 import '../widgets/animated_banner_bubbles.dart';
 import '../widgets/dashboard/water_quality_classification_card.dart';
+import '../services/connectivity_service.dart';
 import '../services/database_service.dart';
 import '../services/sensor_service.dart';
 import '../services/settings_service.dart';
@@ -21,6 +22,7 @@ class DashboardScreen extends StatefulWidget {
   final ValueChanged<int>? onNavigate;
   final ValueChanged<int>? onTankTab;
   final ValueChanged<int>? onControlTab;
+  final bool deferEntrance;
 
   const DashboardScreen({
     super.key,
@@ -28,6 +30,7 @@ class DashboardScreen extends StatefulWidget {
     this.onNavigate,
     this.onTankTab,
     this.onControlTab,
+    this.deferEntrance = false,
   });
 
   @override
@@ -35,11 +38,15 @@ class DashboardScreen extends StatefulWidget {
 }
 
 class DashboardScreenState extends State<DashboardScreen>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin {
   final ScrollController _quickActionsController = ScrollController();
   Timer? _countdownTimer;
+  Timer? _startupGraceTimer;
+  Timer? _deferredEntranceFallbackTimer;
   late AnimationController _pulseController;
   late Animation<double> _pulseAnimation;
+  late AnimationController _entranceController;
+  bool _startupBannerGraceActive = true;
   bool _isTabActive = true;
   String? _profileFirstName;
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _profileSub;
@@ -61,6 +68,21 @@ class DashboardScreenState extends State<DashboardScreen>
     _pulseAnimation = Tween<double>(begin: 0.4, end: 1.0).animate(
       CurvedAnimation(parent: _pulseController, curve: Curves.easeInOut),
     );
+    _entranceController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 740),
+    );
+    if (!widget.deferEntrance) {
+      _entranceController.forward();
+    } else {
+      _deferredEntranceFallbackTimer = Timer(
+        const Duration(milliseconds: 2200),
+        playEntranceAnimation,
+      );
+    }
+    _startupGraceTimer = Timer(const Duration(milliseconds: 1900), () {
+      if (mounted) setState(() => _startupBannerGraceActive = false);
+    });
     SensorService.instance.addListener(_refreshUI);
     SettingsService.instance.addListener(_refreshUI);
     TankService.instance.addListener(_refreshUI);
@@ -73,6 +95,16 @@ class DashboardScreenState extends State<DashboardScreen>
     _countdownTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted && _isTabActive) setState(() {});
     });
+  }
+
+  void playEntranceAnimation({bool replay = false}) {
+    _deferredEntranceFallbackTimer?.cancel();
+    if (!mounted) return;
+    if (replay) {
+      _entranceController.forward(from: 0.0);
+    } else if (_entranceController.status == AnimationStatus.dismissed) {
+      _entranceController.forward();
+    }
   }
 
   void setTabActive(bool active) {
@@ -201,6 +233,9 @@ class DashboardScreenState extends State<DashboardScreen>
     FeedState.schedules.removeListener(_refreshUI);
     FeedState.feederLogs.removeListener(_refreshUI);
     _countdownTimer?.cancel();
+    _startupGraceTimer?.cancel();
+    _deferredEntranceFallbackTimer?.cancel();
+    _entranceController.dispose();
     _pulseController.dispose();
     super.dispose();
   }
@@ -302,6 +337,30 @@ class DashboardScreenState extends State<DashboardScreen>
     return '${months[dt.month - 1]} ${dt.day}, ${dt.year}';
   }
 
+  Widget _buildStaggeredSection(int stage, Widget child) {
+    return AnimatedBuilder(
+      animation: _entranceController,
+      child: child,
+      builder: (context, cachedChild) {
+        if (_entranceController.isCompleted) return cachedChild!;
+        final start = (stage * 0.11).clamp(0.0, 0.55);
+        final end = (start + 0.45).clamp(0.0, 1.0);
+        final raw = ((_entranceController.value - start) / (end - start)).clamp(
+          0.0,
+          1.0,
+        );
+        final t = Curves.easeOutCubic.transform(raw);
+        return Opacity(
+          opacity: t,
+          child: Transform.translate(
+            offset: Offset(0, 18.0 * (1.0 - t)),
+            child: cachedChild,
+          ),
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return Container(
@@ -312,52 +371,97 @@ class DashboardScreenState extends State<DashboardScreen>
             child: SingleChildScrollView(
               child: Column(
                 children: [
-                  _buildGreeting(),
-                  _buildConnectionBanner(),
-                  Padding(
-                    padding: EdgeInsets.symmetric(horizontal: 4),
-                    child: SectionLabel(
-                      label: 'Water Quality Overview',
-                      showLiveData: SensorService.instance.isEspOnline,
-                      liveLabel: 'Live',
-                      icon: Icons.water_drop_outlined,
-                      topPadding: 4,
+                  _buildStaggeredSection(
+                    0,
+                    Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _buildGreeting(),
+                        AnimatedSize(
+                          duration: const Duration(milliseconds: 260),
+                          curve: Curves.easeOutCubic,
+                          alignment: Alignment.topCenter,
+                          child: _buildConnectionBanner(),
+                        ),
+                      ],
                     ),
                   ),
-                  _buildGaugeGrid(context),
-                  const Padding(
-                    padding: EdgeInsets.symmetric(horizontal: 4),
-                    child: SectionLabel(
-                      label: 'Physical Parameter',
-                      showLiveData: false,
-                      icon: Icons.analytics_outlined,
+                  _buildStaggeredSection(
+                    1,
+                    Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 4),
+                          child: SectionLabel(
+                            label: 'Water Quality Overview',
+                            showLiveData: SensorService.instance.isEspOnline,
+                            liveLabel: 'Live',
+                            icon: Icons.water_drop_outlined,
+                            topPadding: 4,
+                          ),
+                        ),
+                        _buildGaugeGrid(context),
+                      ],
                     ),
                   ),
-                  _buildPhysicalParameterRow(context),
-                  const SizedBox(height: 12),
-                  _buildWaterQualityClassificationCard(),
-                  const SizedBox(height: 12),
-                  _buildQuickActionsHeader(),
-                  _buildQuickActions(),
-                  const Padding(
-                    padding: EdgeInsets.symmetric(horizontal: 4),
-                    child: SectionLabel(
-                      label: 'Monitoring & Inventory',
-                      showLiveData: false,
-                      icon: Icons.inventory_2_outlined,
+                  _buildStaggeredSection(
+                    2,
+                    Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Padding(
+                          padding: EdgeInsets.symmetric(horizontal: 4),
+                          child: SectionLabel(
+                            label: 'Physical Parameter',
+                            showLiveData: false,
+                            icon: Icons.analytics_outlined,
+                          ),
+                        ),
+                        _buildPhysicalParameterRow(context),
+                        const SizedBox(height: 12),
+                        _buildWaterQualityClassificationCard(),
+                        const SizedBox(height: 12),
+                      ],
                     ),
                   ),
-                  _buildTankStatusCard(),
-                  const Padding(
-                    padding: EdgeInsets.symmetric(horizontal: 4),
-                    child: SectionLabel(
-                      label: 'Operational Schedule',
-                      showLiveData: false,
-                      icon: Icons.event_note_outlined,
+                  _buildStaggeredSection(
+                    3,
+                    Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _buildQuickActionsHeader(),
+                        _buildQuickActions(),
+                      ],
                     ),
                   ),
-                  _buildFeedingScheduleCard(),
-                  const SizedBox(height: 32),
+                  _buildStaggeredSection(
+                    4,
+                    Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Padding(
+                          padding: EdgeInsets.symmetric(horizontal: 4),
+                          child: SectionLabel(
+                            label: 'Monitoring & Inventory',
+                            showLiveData: false,
+                            icon: Icons.inventory_2_outlined,
+                          ),
+                        ),
+                        _buildTankStatusCard(),
+                        const Padding(
+                          padding: EdgeInsets.symmetric(horizontal: 4),
+                          child: SectionLabel(
+                            label: 'Operational Schedule',
+                            showLiveData: false,
+                            icon: Icons.event_note_outlined,
+                          ),
+                        ),
+                        _buildFeedingScheduleCard(),
+                        const SizedBox(height: 32),
+                      ],
+                    ),
+                  ),
                 ],
               ),
             ),
@@ -389,9 +493,7 @@ class DashboardScreenState extends State<DashboardScreen>
       child: Stack(
         children: [
           const Positioned.fill(
-            child: IgnorePointer(
-              child: AnimatedBannerBubbles(),
-            ),
+            child: IgnorePointer(child: AnimatedBannerBubbles()),
           ),
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 23, 20, 23),
@@ -464,9 +566,7 @@ class DashboardScreenState extends State<DashboardScreen>
             bottom: 0,
             right: 0,
             width: 190,
-            child: IgnorePointer(
-              child: _AnimatedGreetingSeaweed(),
-            ),
+            child: IgnorePointer(child: _AnimatedGreetingSeaweed()),
           ),
         ],
       ),
@@ -491,6 +591,15 @@ class DashboardScreenState extends State<DashboardScreen>
 
     // Do not let cached readings hide a missing or uninitialized tank.
     if (tankService.isInitialized && hasAnyData && error == null && !syncing) {
+      return const SizedBox.shrink();
+    }
+
+    // Suppress transient "Tank not set up yet." and "Connecting to sensors..."
+    // during initial startup warmup while Firestore listeners are attaching.
+    if (_startupBannerGraceActive &&
+        ConnectivityService.instance.isOnline &&
+        error == null &&
+        (!tankService.isInitialized || !ss.initialDataLoaded)) {
       return const SizedBox.shrink();
     }
 
