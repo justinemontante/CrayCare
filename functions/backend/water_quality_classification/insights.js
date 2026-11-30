@@ -277,7 +277,16 @@ function getWaterLevelInsightNote(values, perSensorClasses, waterLevel, waterLev
     return `Note that water level has dropped by ${dropCm} cm, which can reduce thermal stability if it continues to decline.`;
   }
 
-  if (wlRising && hasSubOptimal) {
+  const riseCm =
+    wlRising && typeof waterLevelTrend.absChangeCm === "number"
+      ? waterLevelTrend.absChangeCm
+      : 0;
+  const isRealRefill =
+    wlRising &&
+    riseCm >= 3.0 &&
+    (typeof waterLevel !== "number" || waterLevel > low);
+
+  if (isRealRefill && hasSubOptimal) {
     return "Water level recently increased after a refill, which may temporarily shift temperature, pH, or dissolved oxygen while the tank equilibrates.";
   }
 

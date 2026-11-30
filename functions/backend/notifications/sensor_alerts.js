@@ -5,7 +5,7 @@ const SENSOR_MAP = {
   ph_level: "ph",
   dissolved_oxygen: "do",
   turbidity: "turb",
-  water_level: "waterlevel",
+  water_level: "water_level",
   feed_level: "feedlevel",
 };
 

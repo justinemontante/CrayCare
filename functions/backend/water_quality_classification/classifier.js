@@ -285,7 +285,7 @@ exports.classifyWaterQuality = functions
       fetchRecentReadings(tankId, dateKey, entryId, data.recorded_at),
       fetchExtendedReadings(tankId, dateKey, entryId, data.recorded_at),
       latestRef.get(),
-      tankRef.collection("sensors").doc("waterlevel").get(),
+      tankRef.collection("sensors").doc("water_level").get(),
     ]);
 
     let waterLevelThresholds = null;
