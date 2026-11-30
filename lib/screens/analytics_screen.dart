@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:intl/intl.dart';
 import '../theme/app_colors.dart';
 import '../services/settings_service.dart';
 import '../services/sensor_service.dart';
@@ -1755,6 +1756,25 @@ class AnalyticsScreenState extends State<AnalyticsScreen>
     });
   }
 
+  String _modalDateRangeLabel() {
+    final fmt = DateFormat('MMM d, yyyy');
+    final now = DateTime.now();
+    switch (_activeFilter) {
+      case 'live':
+        return 'Live  •  ${fmt.format(now)}';
+      case '24h':
+        return '${fmt.format(now.subtract(const Duration(hours: 24)))} – ${fmt.format(now)}';
+      case '7d':
+        return '${fmt.format(now.subtract(const Duration(days: 7)))} – ${fmt.format(now)}';
+      case '30d':
+        return '${fmt.format(now.subtract(const Duration(days: 30)))} – ${fmt.format(now)}';
+      case 'custom':
+        return '${fmt.format(_customStartDate)} – ${fmt.format(_customEndDate)}';
+      default:
+        return '';
+    }
+  }
+
   void _showChartModal(
     BuildContext context, {
     required String title,
@@ -1879,6 +1899,17 @@ class AnalyticsScreenState extends State<AnalyticsScreen>
                               ),
                             ),
                           ],
+                        ),
+                        Padding(
+                          padding: const EdgeInsets.only(top: 4, bottom: 2),
+                          child: Text(
+                            _modalDateRangeLabel(),
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w500,
+                              color: AppColors.dark.withValues(alpha: 0.5),
+                            ),
+                          ),
                         ),
                         const SizedBox(height: 10),
                         if (_activeFilter != 'live' && !hideFeedLevelStats)
