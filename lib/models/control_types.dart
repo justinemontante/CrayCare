@@ -99,6 +99,15 @@ List<String> feederWaterQualityWarnings({
       }
       return;
     }
+    if (key == 'do') {
+      if (value < min) {
+        warnings.add(
+          '$label is below range: $formattedValue '
+          '(minimum ${min.toStringAsFixed(decimals)}$unit)',
+        );
+      }
+      return;
+    }
     if (value < min) {
       warnings.add(
         '$label is below range: $formattedValue (minimum ${min.toStringAsFixed(decimals)}$unit)',
@@ -303,10 +312,9 @@ String? feederRecordedOutcome(
     if (at.year != date.year || at.month != date.month || at.day != date.day) {
       continue;
     }
-    if (!feederScheduleWasEffectiveAt(schedule, at)) continue;
     final time = '${schedule.time} ${schedule.ampm}';
     if (log.scheduleKey != null) {
-      if (log.scheduleKey != schedule.id || log.scheduleTime != time) continue;
+      if (log.scheduleKey != schedule.id && log.scheduleTime != time) continue;
     } else if (log.time != time) {
       continue;
     }
