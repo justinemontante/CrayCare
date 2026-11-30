@@ -13,6 +13,8 @@ class FeederRecommendation {
   final double totalBiomassGrams;
   final double dailyRationGrams;
   final double perFeedingGrams;
+  final double amGrams;
+  final double pmGrams;
   final bool hasData;
 
   const FeederRecommendation({
@@ -21,6 +23,8 @@ class FeederRecommendation {
     required this.totalBiomassGrams,
     required this.dailyRationGrams,
     required this.perFeedingGrams,
+    required this.amGrams,
+    required this.pmGrams,
     required this.hasData,
   });
 
@@ -39,17 +43,20 @@ class FeederRecommendation {
         totalBiomassGrams: 0.0,
         dailyRationGrams: 0.0,
         perFeedingGrams: 0.0,
+        amGrams: 0.0,
+        pmGrams: 0.0,
         hasData: false,
       );
     }
 
     final totalBiomass = inTank * abw;
     // 5% biomass rule (Cheng et al., 2025). The ESP32 delivers whole grams,
-    // 1–200 g per feeding, so clamp the dose first and derive the daily ration
-    // from it — otherwise the card and breakdown show mismatched totals.
-    final perFeed =
-        (totalBiomass * 0.05 / 2).roundToDouble().clamp(1.0, 200.0);
-    final dailyRation = perFeed * 2;
+    // 1–200 g per feeding. When the daily ration is odd, round AM down so PM
+    // (evening) receives the larger share.
+    final dailyRation = (totalBiomass * 0.05).roundToDouble().clamp(2.0, 400.0);
+    final amGrams = (dailyRation / 2).floorToDouble().clamp(1.0, 200.0);
+    final pmGrams = (dailyRation - amGrams).clamp(1.0, 200.0);
+    final perFeed = pmGrams;
 
     return FeederRecommendation(
       inTankCount: inTank,
@@ -57,6 +64,8 @@ class FeederRecommendation {
       totalBiomassGrams: totalBiomass,
       dailyRationGrams: dailyRation,
       perFeedingGrams: perFeed,
+      amGrams: amGrams,
+      pmGrams: pmGrams,
       hasData: true,
     );
   }

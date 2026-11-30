@@ -13,15 +13,23 @@ DateTime feedingManilaDate(DateTime instant) {
 class FeedingProgress {
   final FeedingSlot slot;
   final double recommendedGrams;
+  final double? morningRecommendedGrams;
+  final double? eveningRecommendedGrams;
   final double morningDispensedGrams;
   final double eveningDispensedGrams;
 
   const FeedingProgress({
     required this.slot,
     required this.recommendedGrams,
+    this.morningRecommendedGrams,
+    this.eveningRecommendedGrams,
     required this.morningDispensedGrams,
     required this.eveningDispensedGrams,
   });
+
+  double get activeSlotRecommendedGrams => slot == FeedingSlot.morning
+      ? (morningRecommendedGrams ?? recommendedGrams)
+      : (eveningRecommendedGrams ?? recommendedGrams);
 
   double get dispensedGrams => slot == FeedingSlot.morning
       ? morningDispensedGrams
@@ -31,7 +39,7 @@ class FeedingProgress {
       ? eveningDispensedGrams
       : morningDispensedGrams;
 
-  double get remainingGrams => (recommendedGrams - dispensedGrams)
+  double get remainingGrams => (activeSlotRecommendedGrams - dispensedGrams)
       .clamp(0.0, double.infinity)
       .toDouble();
 
@@ -51,7 +59,9 @@ class FeedingProgress {
   /// preventing overfeeding that degrades water quality.
   double get totalDailyDispensed => morningDispensedGrams + eveningDispensedGrams;
 
-  double get dailyRecommendedGrams => recommendedGrams * 2;
+  double get dailyRecommendedGrams =>
+      (morningRecommendedGrams ?? recommendedGrams) +
+      (eveningRecommendedGrams ?? recommendedGrams);
 
   bool get isDailyCapReached =>
       recommendedGrams > 0 && totalDailyDispensed >= dailyRecommendedGrams - 1;
@@ -89,6 +99,8 @@ class FeedingProgress {
 /// [batchEndExclusive] are Manila dates, matching the feed-intake chart.
 FeedingProgress computeFeedingProgress({
   required double recommendedGrams,
+  double? morningRecommendedGrams,
+  double? eveningRecommendedGrams,
   required List<LogEntry> logs,
   required DateTime now,
   DateTime? batchStart,
@@ -128,6 +140,8 @@ FeedingProgress computeFeedingProgress({
   return FeedingProgress(
     slot: slot,
     recommendedGrams: recommendedGrams,
+    morningRecommendedGrams: morningRecommendedGrams,
+    eveningRecommendedGrams: eveningRecommendedGrams,
     morningDispensedGrams: morning,
     eveningDispensedGrams: evening,
   );
