@@ -261,7 +261,7 @@ function getWaterLevelInsightNote(values, perSensorClasses, waterLevel, waterLev
 
   if (isLowShallow) {
     const depthText = waterLevel.toFixed(1);
-    return `In addition, water depth is low at ${depthText} cm. Top up with clean, pre-aerated aged water to maintain proper depth.`;
+    return `In addition, water depth is low at ${depthText} cm, which reduces water volume and thermal stability.`;
   }
 
   if (wlFalling && dropCm !== null) {
