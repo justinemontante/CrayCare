@@ -213,6 +213,11 @@ class NotificationService extends ChangeNotifier {
   StreamSubscription<String>? _tokenSub;
   StreamSubscription<RemoteMessage>? _foregroundMessageSub;
 
+  // Public getters for feeder sound — respects user's sound preference.
+  // Dispensing animation sound is completely isolated; missing assets never crash.
+  bool get isSoundEnabled => _notifSound;
+  bool get isVibrationEnabled => _notifVibration;
+
   Iterable<NotificationItem> get _visibleNotifications => _notifications.where(
     (notification) =>
         !notification.created_at.toUtc().isBefore(_notificationsVisibleFromUtc),
