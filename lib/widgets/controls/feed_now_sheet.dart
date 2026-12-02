@@ -63,7 +63,8 @@ class _FeedNowSheetState extends State<FeedNowSheet> {
     final progress = widget.progress;
     final grams = _grams;
     if (progress == null || progress.isDone || grams == null) return false;
-    return progress.dispensedGrams + grams >= progress.recommendedGrams - 1;
+    return progress.dispensedGrams + grams >=
+        progress.activeSlotRecommendedGrams;
   }
 
   String? _validationError(double? grams) {
@@ -379,15 +380,19 @@ class _FeedNowSheetState extends State<FeedNowSheet> {
               _buildPlanSlot(
                 label: 'AM',
                 dispensed: progress.morningDispensedGrams,
-                recommended: progress.recommendedGrams,
+                recommended: progress.morningRecommendedGrams ??
+                    progress.recommendedGrams,
                 active: progress.slot == FeedingSlot.morning,
+                dailyCapReached: progress.isDailyCapReached,
               ),
               const SizedBox(width: 14),
               _buildPlanSlot(
                 label: 'PM',
                 dispensed: progress.eveningDispensedGrams,
-                recommended: progress.recommendedGrams,
+                recommended: progress.eveningRecommendedGrams ??
+                    progress.recommendedGrams,
                 active: progress.slot == FeedingSlot.evening,
+                dailyCapReached: progress.isDailyCapReached,
               ),
             ],
           ),
@@ -401,9 +406,11 @@ class _FeedNowSheetState extends State<FeedNowSheet> {
     required double dispensed,
     required double recommended,
     required bool active,
+    required bool dailyCapReached,
   }) {
     final remaining = (recommended - dispensed).clamp(0.0, recommended);
     final complete = remaining < 1;
+    final capped = dailyCapReached && !complete;
     final value = recommended <= 0
         ? 0.0
         : (dispensed / recommended).clamp(0.0, 1.0).toDouble();
@@ -434,12 +441,14 @@ class _FeedNowSheetState extends State<FeedNowSheet> {
               ),
               const Spacer(),
               Text(
-                complete ? 'Done' : '${remaining.round()} left',
+                complete ? 'Done' : capped ? 'Capped' : '${remaining.round()} left',
                 style: TextStyle(
                   fontSize: 10,
                   fontWeight: FontWeight.w600,
                   color: complete
                       ? AppColors.success
+                      : capped
+                      ? AppColors.warningDark
                       : AppColors.darkWith(0.45),
                 ),
               ),
@@ -453,7 +462,11 @@ class _FeedNowSheetState extends State<FeedNowSheet> {
               minHeight: 4,
               backgroundColor: AppColors.darkWith(0.08),
               valueColor: AlwaysStoppedAnimation<Color>(
-                complete ? AppColors.success : AppColors.primary,
+                complete
+                    ? AppColors.success
+                    : capped
+                    ? AppColors.warningDark
+                    : AppColors.primary,
               ),
             ),
           ),

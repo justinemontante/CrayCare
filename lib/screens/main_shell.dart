@@ -584,18 +584,32 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
               if (result != null && mounted) setState(() => _setPhoto(result));
             },
             child: Container(
-              width: 42,
-              height: 42,
+              width: 46,
+              height: 46,
+              padding: const EdgeInsets.all(2.5),
               decoration: BoxDecoration(
-                color: photoImage == null ? AppColors.primary : null,
+                color: AppColors.primary,
                 shape: BoxShape.circle,
-                image: photoImage != null
-                    ? DecorationImage(image: photoImage, fit: BoxFit.cover)
+                boxShadow: [
+                  BoxShadow(
+                    color: AppColors.primary.withValues(alpha: 0.20),
+                    blurRadius: 8,
+                    offset: const Offset(0, 2),
+                  ),
+                ],
+              ),
+              child: Container(
+                decoration: BoxDecoration(
+                  color: photoImage == null ? AppColors.primary : null,
+                  shape: BoxShape.circle,
+                  image: photoImage != null
+                      ? DecorationImage(image: photoImage, fit: BoxFit.cover)
+                      : null,
+                ),
+                child: photoImage == null
+                    ? const Icon(Icons.person, color: Colors.white, size: 20)
                     : null,
               ),
-              child: photoImage == null
-                  ? const Icon(Icons.person, color: Colors.white, size: 20)
-                  : null,
             ),
           ),
         ],

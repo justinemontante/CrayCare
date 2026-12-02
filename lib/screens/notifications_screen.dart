@@ -99,7 +99,7 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
                   const SizedBox(width: 6),
                   _buildKpiCard('Critical Today', '${svc.criticalCount}', AppColors.critical),
                   const SizedBox(width: 6),
-                  _buildKpiCard('Reminders', '${svc.reminderCount}', AppColors.warningDark),
+                  _buildKpiCard('Today Rem.', '${svc.todayReminderCount}', AppColors.warningDark),
                 ],
               ),
             ),
@@ -203,31 +203,28 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
 
   Widget _buildHeaderRow() {
     final svc = NotificationService.instance;
+    if (svc.unreadCount == 0) return const SizedBox(height: 8);
+
     return SizedBox(
       height: 36,
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 14),
         child: Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          mainAxisAlignment: MainAxisAlignment.end,
           children: [
-            Text(
-              '${_filtered.length} notification${_filtered.length == 1 ? '' : 's'}',
-              style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: AppColors.darkWith(0.5)),
-            ),
-            if (svc.unreadCount > 0)
-              TextButton.icon(
-                onPressed: svc.markAllRead,
-                icon: const Icon(Icons.done_all_rounded, size: 13),
-                label: const Text('Mark all read'),
-                style: TextButton.styleFrom(
-                  foregroundColor: AppColors.primary,
-                  padding: const EdgeInsets.symmetric(horizontal: 4),
-                  minimumSize: const Size(0, 28),
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  visualDensity: VisualDensity.compact,
-                  textStyle: const TextStyle(fontSize: 9, fontWeight: FontWeight.w700),
-                ),
+            TextButton.icon(
+              onPressed: svc.markAllRead,
+              icon: const Icon(Icons.done_all_rounded, size: 13),
+              label: const Text('Mark all read'),
+              style: TextButton.styleFrom(
+                foregroundColor: AppColors.primary,
+                padding: const EdgeInsets.symmetric(horizontal: 4),
+                minimumSize: const Size(0, 28),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                visualDensity: VisualDensity.compact,
+                textStyle: const TextStyle(fontSize: 9, fontWeight: FontWeight.w700),
               ),
+            ),
           ],
         ),
       ),
@@ -240,18 +237,30 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
       final key = _dateGroupKey(n.created_at);
       grouped.putIfAbsent(key, () => []).add(n);
     }
-    return ListView(
+    final groups = grouped.entries.toList(growable: false);
+    return ListView.builder(
       padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
-      children: grouped.entries.map((entry) => Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(2, 8, 2, 4),
-            child: Text(entry.key, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: AppColors.primary)),
-          ),
-          ...entry.value.map(_buildNotificationItem),
-        ],
-      )).toList(),
+      itemCount: groups.length,
+      itemBuilder: (context, index) {
+        final entry = groups[index];
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(2, 8, 2, 4),
+              child: Text(
+                entry.key,
+                style: const TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  color: AppColors.primary,
+                ),
+              ),
+            ),
+            ...entry.value.map(_buildNotificationItem),
+          ],
+        );
+      },
     );
   }
 

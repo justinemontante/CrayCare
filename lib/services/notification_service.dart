@@ -167,28 +167,21 @@ Future<void> firebaseBackgroundMessageHandler(RemoteMessage message) async {
 class NotificationService extends ChangeNotifier {
   static final NotificationService instance = NotificationService._();
   NotificationService._();
-  // Show only notifications created since the notification reset on
-  // 2026-10-31. Existing Firestore documents stay intact but remain hidden.
-  static final DateTime _notificationsVisibleFromUtc = DateTime.utc(
-    2026,
-    10,
-    31,
-    5,
-    54,
-    42,
-  );
-  static const int _notificationCacheLimit = 100;
-  static const String _notificationCacheKeyPrefix = 'notifications_cache_v2_';
+  static const String _notificationCacheKeyPrefix = 'notifications_cache_v3_';
+  static const String _notificationHistoryLoadedKeyPrefix =
+      'notifications_history_loaded_v3_';
   static const String _notificationCursorSecondsKeyPrefix =
-      'notifications_cursor_seconds_v2_';
+      'notifications_cursor_seconds_v3_';
   static const String _notificationCursorNanosKeyPrefix =
-      'notifications_cursor_nanos_v2_';
+      'notifications_cursor_nanos_v3_';
   static const String _notificationCursorIdKeyPrefix =
-      'notifications_cursor_id_v2_';
+      'notifications_cursor_id_v3_';
+  static const int _notificationWriteBatchSize = 450;
   final List<NotificationItem> _notifications = [];
   Future<void> _cacheWriteQueue = Future<void>.value();
   Timestamp? _notificationCursor;
   String? _notificationCursorId;
+  bool _notificationHistoryLoaded = false;
   int _notificationSyncGeneration = 0;
   bool _initialized = false;
   bool _notifSound = true;
@@ -218,10 +211,7 @@ class NotificationService extends ChangeNotifier {
   bool get isSoundEnabled => _notifSound;
   bool get isVibrationEnabled => _notifVibration;
 
-  Iterable<NotificationItem> get _visibleNotifications => _notifications.where(
-    (notification) =>
-        !notification.created_at.toUtc().isBefore(_notificationsVisibleFromUtc),
-  );
+  Iterable<NotificationItem> get _visibleNotifications => _notifications;
   List<NotificationItem> get notifications =>
       List.unmodifiable(_visibleNotifications);
 
@@ -245,8 +235,9 @@ class NotificationService extends ChangeNotifier {
   List<NotificationItem> get todayNotifications =>
       _visibleNotifications.where((n) => _isToday(n.created_at)).toList();
   int get todayCount => todayNotifications.length;
-  int get reminderCount =>
-      _visibleNotifications.where((n) => n.notif_type == 'reminder').length;
+  int get todayReminderCount => _visibleNotifications
+      .where((n) => n.notif_type == 'reminder' && _isToday(n.created_at))
+      .length;
 
   void init() {
     if (_initialized) return;
@@ -259,6 +250,7 @@ class NotificationService extends ChangeNotifier {
       _cancelSubscriptions();
       _notificationCursor = null;
       _notificationCursorId = null;
+      _notificationHistoryLoaded = false;
       _notificationSyncGeneration++;
       _userRole = null;
       if (user != null) _listenProfile();
@@ -299,6 +291,9 @@ class NotificationService extends ChangeNotifier {
             _prefsSub?.cancel();
             _prefsSub = null;
             _notifications.clear();
+            _notificationCursor = null;
+            _notificationCursorId = null;
+            _notificationHistoryLoaded = false;
             try {
               final token = await FirebaseMessaging.instance.getToken();
               if (token != null) await _removeCurrentDeviceToken(user, token);
@@ -592,18 +587,13 @@ class NotificationService extends ChangeNotifier {
 
     final collection = FirebaseFirestore.instance
         .collection('notifications')
-        .where('uid', isEqualTo: uid)
-        .where(
-          'created_at',
-          isGreaterThanOrEqualTo: Timestamp.fromDate(
-            _notificationsVisibleFromUtc,
-          ),
-        );
+        .where('uid', isEqualTo: uid);
 
-    if (_notificationCursor == null || _notificationCursorId == null) {
-      final initialQuery = collection
-          .orderBy('created_at', descending: true)
-          .limit(_notificationCacheLimit);
+    if (!_notificationHistoryLoaded) {
+      final initialQuery = collection.orderBy(
+        'created_at',
+        descending: true,
+      );
       QuerySnapshot<Map<String, dynamic>>? initial;
       try {
         initial = await initialQuery.get(
@@ -627,7 +617,12 @@ class NotificationService extends ChangeNotifier {
             _advanceNotificationCursor(doc.id, doc.data());
           }
         }
-        _sortAndLimitNotifications();
+        _notificationHistoryLoaded = !initial.metadata.isFromCache;
+        if (!_notificationHistoryLoaded) {
+          _notificationCursor = null;
+          _notificationCursorId = null;
+        }
+        _sortNotifications();
         _persistNotificationCache(uid);
         notifyListeners();
       }
@@ -663,8 +658,11 @@ class NotificationService extends ChangeNotifier {
                 _advanceNotificationCursor(doc.id, data);
               }
             }
+            if (!snapshot.metadata.isFromCache) {
+              _notificationHistoryLoaded = true;
+            }
             if (changed || !snapshot.metadata.isFromCache) {
-              _sortAndLimitNotifications();
+              _sortNotifications();
               _persistNotificationCache(uid);
               notifyListeners();
             }
@@ -685,21 +683,26 @@ class NotificationService extends ChangeNotifier {
       final prefs = await SharedPreferences.getInstance();
       final raw = prefs.getString('$_notificationCacheKeyPrefix$uid');
       final cached = <NotificationItem>[];
+      var cacheCanRepresentFullHistory = false;
       if (raw != null) {
         final decoded = jsonDecode(raw);
         if (decoded is List) {
+          cacheCanRepresentFullHistory = true;
           for (final value in decoded) {
-            if (value is! Map) continue;
+            if (value is! Map) {
+              cacheCanRepresentFullHistory = false;
+              continue;
+            }
             final map = Map<String, dynamic>.from(value);
             final createdMs = map['created_at_ms'];
-            if (map['id'] is! String || createdMs is! num) continue;
+            if (map['id'] is! String || createdMs is! num) {
+              cacheCanRepresentFullHistory = false;
+              continue;
+            }
             final createdAt = DateTime.fromMillisecondsSinceEpoch(
               createdMs.toInt(),
               isUtc: true,
             ).toLocal();
-            if (createdAt.toUtc().isBefore(_notificationsVisibleFromUtc)) {
-              continue;
-            }
             cached.add(
               NotificationItem(
                 id: map['id'] as String,
@@ -713,17 +716,29 @@ class NotificationService extends ChangeNotifier {
           }
         }
       }
-      final seconds = prefs.getInt('$_notificationCursorSecondsKeyPrefix$uid');
-      final nanos = prefs.getInt('$_notificationCursorNanosKeyPrefix$uid');
-      final cursorId = prefs.getString('$_notificationCursorIdKeyPrefix$uid');
+      _notificationHistoryLoaded =
+          cacheCanRepresentFullHistory &&
+          prefs.getBool('$_notificationHistoryLoadedKeyPrefix$uid') == true;
+      final seconds = _notificationHistoryLoaded
+          ? prefs.getInt('$_notificationCursorSecondsKeyPrefix$uid')
+          : null;
+      final nanos = _notificationHistoryLoaded
+          ? prefs.getInt('$_notificationCursorNanosKeyPrefix$uid')
+          : null;
+      final cursorId = _notificationHistoryLoaded
+          ? prefs.getString('$_notificationCursorIdKeyPrefix$uid')
+          : null;
       _notifications
         ..clear()
         ..addAll(cached);
       if (seconds != null && nanos != null && cursorId != null) {
         _notificationCursor = Timestamp(seconds, nanos);
         _notificationCursorId = cursorId;
+      } else {
+        _notificationCursor = null;
+        _notificationCursorId = null;
       }
-      _sortAndLimitNotifications();
+      _sortNotifications();
       notifyListeners();
     } catch (error) {
       debugPrint('[Notif] Could not load local notification cache: $error');
@@ -732,10 +747,7 @@ class NotificationService extends ChangeNotifier {
 
   bool _upsertNotification(String id, Map<String, dynamic> data) {
     final createdAt = parsePredictionTimestamp(data['created_at'])?.toLocal();
-    if (createdAt == null ||
-        createdAt.toUtc().isBefore(_notificationsVisibleFromUtc)) {
-      return false;
-    }
+    if (createdAt == null) return false;
     final notification = NotificationItem(
       id: id,
       notif_type: data['notif_type']?.toString() ?? 'operational',
@@ -775,14 +787,8 @@ class NotificationService extends ChangeNotifier {
     }
   }
 
-  void _sortAndLimitNotifications() {
+  void _sortNotifications() {
     _notifications.sort((a, b) => b.created_at.compareTo(a.created_at));
-    if (_notifications.length > _notificationCacheLimit) {
-      _notifications.removeRange(
-        _notificationCacheLimit,
-        _notifications.length,
-      );
-    }
   }
 
   void _persistNotificationCache(String uid) {
@@ -804,10 +810,15 @@ class NotificationService extends ChangeNotifier {
     );
     final cursor = _notificationCursor;
     final cursorId = _notificationCursorId;
+    final historyLoaded = _notificationHistoryLoaded;
     _cacheWriteQueue = _cacheWriteQueue
         .then((_) async {
           final prefs = await SharedPreferences.getInstance();
           await prefs.setString('$_notificationCacheKeyPrefix$uid', content);
+          await prefs.setBool(
+            '$_notificationHistoryLoadedKeyPrefix$uid',
+            historyLoaded,
+          );
           if (cursor != null && cursorId != null) {
             await prefs.setInt(
               '$_notificationCursorSecondsKeyPrefix$uid',
@@ -821,6 +832,10 @@ class NotificationService extends ChangeNotifier {
               '$_notificationCursorIdKeyPrefix$uid',
               cursorId,
             );
+          } else {
+            await prefs.remove('$_notificationCursorSecondsKeyPrefix$uid');
+            await prefs.remove('$_notificationCursorNanosKeyPrefix$uid');
+            await prefs.remove('$_notificationCursorIdKeyPrefix$uid');
           }
         })
         .catchError((Object error) {
@@ -831,20 +846,41 @@ class NotificationService extends ChangeNotifier {
   void markAllRead() {
     final uid = FirebaseAuth.instance.currentUser?.uid ?? '';
     if (uid.isEmpty) return;
-    final visible = _visibleNotifications.toList();
-    for (final n in visible) {
+    final unread = _visibleNotifications.where((n) => n.isUnread).toList();
+    if (unread.isEmpty) return;
+    for (final n in unread) {
       n.is_read = true;
     }
     notifyListeners();
-    final fs = FirebaseFirestore.instance;
-    for (final n in visible) {
-      fs
-          .collection('notifications')
-          .doc(n.id)
-          .update({'is_read': true})
-          .catchError((_) {});
-    }
     _persistNotificationCache(uid);
+    unawaited(
+      _markNotificationsReadRemotely(unread.map((n) => n.id).toList()),
+    );
+  }
+
+  Future<void> _markNotificationsReadRemotely(List<String> ids) async {
+    final firestore = FirebaseFirestore.instance;
+    for (
+      var start = 0;
+      start < ids.length;
+      start += _notificationWriteBatchSize
+    ) {
+      final end = start + _notificationWriteBatchSize < ids.length
+          ? start + _notificationWriteBatchSize
+          : ids.length;
+      final batch = firestore.batch();
+      for (final id in ids.sublist(start, end)) {
+        batch.update(firestore.collection('notifications').doc(id), {
+          'is_read': true,
+        });
+      }
+      try {
+        await batch.commit();
+      } catch (error) {
+        debugPrint('[NotificationService] Failed to mark all read: $error');
+        return;
+      }
+    }
   }
 
   void markAsRead(String id) {
@@ -868,19 +904,36 @@ class NotificationService extends ChangeNotifier {
   Future<void> clearAll() async {
     final uid = FirebaseAuth.instance.currentUser?.uid ?? '';
     if (uid.isEmpty) return;
+    final idsToDelete = _visibleNotifications.map((n) => n.id).toList();
+    if (idsToDelete.isEmpty) return;
+    final deletedIds = <String>[];
+    final firestore = FirebaseFirestore.instance;
     try {
-      final batch = FirebaseFirestore.instance.batch();
-      final idsToDelete = _visibleNotifications.map((n) => n.id).toList();
-      for (final id in idsToDelete) {
-        batch.delete(
-          FirebaseFirestore.instance.collection('notifications').doc(id),
-        );
+      for (
+        var start = 0;
+        start < idsToDelete.length;
+        start += _notificationWriteBatchSize
+      ) {
+        final end = start + _notificationWriteBatchSize < idsToDelete.length
+            ? start + _notificationWriteBatchSize
+            : idsToDelete.length;
+        final batch = firestore.batch();
+        for (final id in idsToDelete.sublist(start, end)) {
+          batch.delete(firestore.collection('notifications').doc(id));
+        }
+        await batch.commit();
+        deletedIds.addAll(idsToDelete.sublist(start, end));
       }
-      if (idsToDelete.isNotEmpty) await batch.commit();
-      _notifications.removeWhere((n) => idsToDelete.contains(n.id));
+      _notifications.removeWhere((n) => deletedIds.contains(n.id));
       _persistNotificationCache(uid);
       notifyListeners();
     } catch (e) {
+      if (deletedIds.isNotEmpty) {
+        final deleted = deletedIds.toSet();
+        _notifications.removeWhere((n) => deleted.contains(n.id));
+        _persistNotificationCache(uid);
+        notifyListeners();
+      }
       debugPrint('[NotificationService] Failed to clear Firebase: $e');
     }
   }

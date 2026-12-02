@@ -1,16 +1,8 @@
 import 'dart:math' as math;
-import 'dart:ui';
 import 'package:flutter/material.dart';
 import '../../theme/app_colors.dart';
 
-/// Rich CrayCare automatic-feeder animation shown while [FeederService.isRunning]
-/// is true:
-/// - Feed hopper with visible settling pellets
-/// - Micro-vibrating blower housing with spinning turbine impeller
-/// - Airflow jet cone + streaks
-/// - Parabolic 3D-shaded pellets hitting a dual-sine aqua water wave
-/// - Surface splash droplets + expanding ripples
-/// - Underwater sinking pellets trailing tiny rising air bubbles
+
 class DispensingBlowerAnimation extends StatefulWidget {
   const DispensingBlowerAnimation({super.key});
 
@@ -755,7 +747,7 @@ class _SuccessBurstPainter extends CustomPainter {
 }
 
 /// Polished animated modal card for the 4 feeder states (waiting, dispensing,
-/// done, failed) with backdrop blur, context pills, and live shimmer bar.
+/// done, failed) with a dimmed backdrop, context pills, and live shimmer bar.
 class FeederDispenseModal extends StatelessWidget {
   final String stageKey;
   final bool isWaiting;
@@ -799,13 +791,10 @@ class FeederDispenseModal extends StatelessWidget {
         ? AppColors.success
         : AppColors.primary;
 
-    return ClipRect(
-      child: BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: 4.5, sigmaY: 4.5),
-        child: ColoredBox(
-          color: AppColors.dark.withValues(alpha: 0.28),
-          child: Center(
-          child: Container(
+    return ColoredBox(
+      color: AppColors.dark.withValues(alpha: 0.4),
+      child: Center(
+        child: Container(
             constraints: const BoxConstraints(maxWidth: 332),
             margin: const EdgeInsets.symmetric(horizontal: 32),
             padding: const EdgeInsets.fromLTRB(20, 18, 20, 22),
@@ -980,8 +969,6 @@ class FeederDispenseModal extends StatelessWidget {
             ),
           ),
         ),
-      ),
-    ),
     );
   }
 }

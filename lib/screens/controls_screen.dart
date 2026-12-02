@@ -18,7 +18,6 @@ import '../services/connectivity_service.dart';
 import '../services/esp_service.dart';
 import '../services/actuator_log_service.dart';
 import '../services/database_service.dart';
-import '../services/feeder_sound_service.dart';
 import '../utils/feeding_progress.dart';
 import '../utils/snackbar_helper.dart';
 
@@ -213,7 +212,6 @@ class ControlsScreenState extends State<ControlsScreen> {
     _dispenseTimer?.cancel();
     _runtimeTimer?.cancel();
     _timeCtl.dispose();
-    unawaited(FeederSoundService.instance.stop());
     super.dispose();
   }
 
@@ -256,9 +254,6 @@ class ControlsScreenState extends State<ControlsScreen> {
         _feedState = completed ? _FeedState.done : _FeedState.failed;
         if (completed) {
           unawaited(HapticFeedback.mediumImpact());
-          unawaited(FeederSoundService.instance.playDone(success: true));
-        } else {
-          unawaited(FeederSoundService.instance.playDone(success: false));
         }
         _feedNotice = outcome == 'skipped_insufficient'
             ? 'Skipped: feed level is critical. Refill the hopper before feeding.'
@@ -278,7 +273,6 @@ class ControlsScreenState extends State<ControlsScreen> {
               _activeCommandId = null;
               _activeFeedGrams = null;
             });
-            unawaited(FeederSoundService.instance.stop());
           },
         );
       } else if (svc.statusCommandId == _activeCommandId &&
@@ -286,7 +280,6 @@ class ControlsScreenState extends State<ControlsScreen> {
           _feedState == _FeedState.waiting) {
         _feedState = _FeedState.dispensing;
         unawaited(HapticFeedback.lightImpact());
-        unawaited(FeederSoundService.instance.playDispensing());
       }
       _wasRunning = isRunning;
       _lastDispenseCount = svc.dispenseCount;
@@ -299,14 +292,12 @@ class ControlsScreenState extends State<ControlsScreen> {
       if (isRunning) {
         _dispenseCountAtStart = svc.dispenseCount;
         _feedState = _FeedState.dispensing;
-        unawaited(FeederSoundService.instance.playDispensing());
         _dispenseTimer?.cancel();
         _dispenseTimer = Timer(_dispenseTimeoutForGrams(_activeFeedGrams), () {
           if (!mounted) return;
           _feedNotice =
               'No confirmation received. Check feeding history before retrying.';
           _feedState = _FeedState.failed;
-          unawaited(FeederSoundService.instance.playDone(success: false));
           _feedTimer?.cancel();
           _feedTimer = Timer(const Duration(seconds: 3), () {
             _updateState(() {
@@ -314,7 +305,6 @@ class ControlsScreenState extends State<ControlsScreen> {
               _manualFeedInitiated = false;
               _activeFeedGrams = null;
             });
-            unawaited(FeederSoundService.instance.stop());
           });
           _notifyIfActive();
         });
@@ -326,14 +316,12 @@ class ControlsScreenState extends State<ControlsScreen> {
           _feedNotice =
               'Feeding could not be confirmed. Check feeding history before retrying.';
           _feedState = _FeedState.failed;
-          unawaited(FeederSoundService.instance.playDone(success: false));
           _feedTimer?.cancel();
           _feedTimer = Timer(const Duration(seconds: 3), () {
             _updateState(() {
               _feedState = _FeedState.hidden;
               _manualFeedInitiated = false;
             });
-            unawaited(FeederSoundService.instance.stop());
           });
         }
       }
@@ -346,7 +334,6 @@ class ControlsScreenState extends State<ControlsScreen> {
         _dispenseTimer?.cancel();
         _feedState = _FeedState.done;
         unawaited(HapticFeedback.mediumImpact());
-        unawaited(FeederSoundService.instance.playDone(success: true));
         _feedTimer?.cancel();
         _feedTimer = Timer(const Duration(milliseconds: 1850), () {
           _updateState(() {
@@ -354,7 +341,6 @@ class ControlsScreenState extends State<ControlsScreen> {
             _manualFeedInitiated = false;
             _activeFeedGrams = null;
           });
-          unawaited(FeederSoundService.instance.stop());
         });
       }
       _lastDispenseCount = svc.dispenseCount;
@@ -740,7 +726,9 @@ class ControlsScreenState extends State<ControlsScreen> {
         }
       }
       progress = computeFeedingProgress(
-        recommendedGrams: rec.perFeedingGrams,
+        recommendedGrams: rec.pmGrams,
+        morningRecommendedGrams: rec.amGrams,
+        eveningRecommendedGrams: rec.pmGrams,
         logs: FeederService.instance.logs,
         now: _manilaNow(),
         batchStart: batchStart,

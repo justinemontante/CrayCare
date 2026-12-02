@@ -43,10 +43,19 @@ class FeedingProgress {
       .clamp(0.0, double.infinity)
       .toDouble();
 
+  double get remainingDailyGrams =>
+      (dailyRecommendedGrams - totalDailyDispensed)
+          .clamp(0.0, double.infinity)
+          .toDouble();
+
   /// The firmware dispenses whole grams only. Never round a remainder up into
-  /// an amount that would exceed the recommended dose.
-  double get dispensableGrams =>
-      remainingGrams >= 1 ? remainingGrams.floorToDouble() : 0.0;
+  /// an amount that would exceed either the slot recommendation or daily cap.
+  double get dispensableGrams {
+    if (remainingGrams < 1 || remainingDailyGrams < 1) return 0.0;
+    final slotGrams = remainingGrams.floorToDouble();
+    final dailyGrams = remainingDailyGrams.floorToDouble();
+    return slotGrams < dailyGrams ? slotGrams : dailyGrams;
+  }
 
   bool get canApply => dispensableGrams >= 1;
 
@@ -64,14 +73,14 @@ class FeedingProgress {
       (eveningRecommendedGrams ?? recommendedGrams);
 
   bool get isDailyCapReached =>
-      recommendedGrams > 0 && totalDailyDispensed >= dailyRecommendedGrams - 1;
+      dailyRecommendedGrams > 0 && totalDailyDispensed >= dailyRecommendedGrams;
 
   String get slotLabel => slot == FeedingSlot.morning ? 'AM' : 'PM';
 
   String get slotName => slot == FeedingSlot.morning ? 'morning' : 'afternoon';
 
   String get progressNote {
-    if (recommendedGrams <= 0) return 'No recommendation available.';
+    if (dailyRecommendedGrams <= 0) return 'No recommendation available.';
     if (isDailyCapReached) {
       return 'Daily feeding target reached (${totalDailyDispensed.round()}/'
           '${dailyRecommendedGrams.round()} g). Dispense is locked to prevent '
@@ -80,11 +89,11 @@ class FeedingProgress {
     if (isDone) {
       final next = slot == FeedingSlot.morning ? 'PM' : 'AM';
       return 'Already fed $slotName: ${dispensedGrams.round()}/'
-          '${recommendedGrams.round()} g. Next feeding is $next.';
+          '${activeSlotRecommendedGrams.round()} g. Next feeding is $next.';
     }
     if (dispensedGrams > 0) {
       return 'Already fed $slotName: ${dispensedGrams.round()}/'
-          '${recommendedGrams.round()} g. Only ${dispensableGrams.round()} g '
+          '${activeSlotRecommendedGrams.round()} g. Only ${dispensableGrams.round()} g '
           'remains — do not use the full dose.';
     }
     return 'No feed recorded yet this $slotName. '

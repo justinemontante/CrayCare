@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:intl/intl.dart';
 import '../theme/app_colors.dart';
 import '../services/settings_service.dart';
 import '../services/sensor_service.dart';
@@ -1756,20 +1755,24 @@ class AnalyticsScreenState extends State<AnalyticsScreen>
     });
   }
 
+  static String _fmtDate(DateTime d) {
+    const months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+    return '${months[d.month - 1]} ${d.day}, ${d.year}';
+  }
+
   String _modalDateRangeLabel() {
-    final fmt = DateFormat('MMM d, yyyy');
     final now = DateTime.now();
     switch (_activeFilter) {
       case 'live':
-        return 'Live  •  ${fmt.format(now)}';
+        return 'Live  •  ${_fmtDate(now)}';
       case '24h':
-        return '${fmt.format(now.subtract(const Duration(hours: 24)))} – ${fmt.format(now)}';
+        return '${_fmtDate(now.subtract(const Duration(hours: 24)))} – ${_fmtDate(now)}';
       case '7d':
-        return '${fmt.format(now.subtract(const Duration(days: 7)))} – ${fmt.format(now)}';
+        return '${_fmtDate(now.subtract(const Duration(days: 7)))} – ${_fmtDate(now)}';
       case '30d':
-        return '${fmt.format(now.subtract(const Duration(days: 30)))} – ${fmt.format(now)}';
+        return '${_fmtDate(now.subtract(const Duration(days: 30)))} – ${_fmtDate(now)}';
       case 'custom':
-        return '${fmt.format(_customStartDate)} – ${fmt.format(_customEndDate)}';
+        return '${_fmtDate(_customStartDate)} – ${_fmtDate(_customEndDate)}';
       default:
         return '';
     }

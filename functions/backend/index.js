@@ -518,10 +518,10 @@ exports.onSensorUpdate = functions.runWith({failurePolicy: true}).region("asia-s
         const value = sensorValue(sensorName, afterData);
         if (value === null) continue;
 
-        const newState = stateForSensor(sensorName, value, thresholds[sensorName], prevState);
         const stored = storedStates[svcKey] || {};
         const prevState = stored.state || "unknown";
         const prevDir   = stored.dir   || null;
+        const newState = stateForSensor(sensorName, value, thresholds[sensorName], prevState);
         const lastAlertedAt = stored.alertedAt
           ? (typeof stored.alertedAt.toMillis === "function"
               ? stored.alertedAt.toMillis()
@@ -933,5 +933,27 @@ exports.onAutoActuatorLogCreate = functions.runWith({failurePolicy: true}).regio
         data: { operational: "true", critical: "false" },
       }, "operational"),
     });
+    return null;
+  });
+
+exports.resetDailyScheduleGrams = functions.region("asia-southeast1").pubsub
+  .schedule("0 0 * * *")
+  .timeZone("Asia/Manila")
+  .onRun(async () => {
+    const tanksSnap = await firestoreDb.collection("tanks").get();
+    const batch = firestoreDb.batch();
+    let count = 0;
+    for (const tankDoc of tanksSnap.docs) {
+      const schedSnap = await tankDoc.ref.collection("feeder_schedules").get();
+      for (const sDoc of schedSnap.docs) {
+        const data = sDoc.data() || {};
+        if (typeof data.base_grams === "number" && data.grams !== data.base_grams) {
+          batch.update(sDoc.ref, { grams: data.base_grams });
+          count++;
+        }
+      }
+    }
+    if (count > 0) await batch.commit();
+    console.log(`resetDailyScheduleGrams: restored ${count} schedule(s)`);
     return null;
   });
