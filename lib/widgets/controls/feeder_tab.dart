@@ -1939,34 +1939,13 @@ class FeederTab extends StatelessWidget {
                   ),
                   if (s.grams != null) ...[
                     const SizedBox(height: 1),
-                    Builder(
-                      builder: (_) {
-                        final isMorning = feederScheduleMinutes(s) < 720;
-                        final slotProgress = computeFeedingProgress(
-                          recommendedGrams: s.grams!,
-                          logs: FeederService.instance.logs,
-                          now: _manilaNow(),
-                        );
-                        final slotDispensed = isMorning
-                            ? slotProgress.morningDispensedGrams
-                            : slotProgress.eveningDispensedGrams;
-                        final leftToday = (s.grams! - slotDispensed)
-                            .clamp(0.0, s.grams!)
-                            .round();
-                        final showLeft = status == 'upcoming' &&
-                            slotDispensed > 0 &&
-                            leftToday < s.grams!.round();
-                        return Text(
-                          showLeft
-                              ? '${s.grams!.toStringAsFixed(1)}g  •  ${leftToday}g left today'
-                              : '${s.grams!.toStringAsFixed(1)}g',
-                          style: TextStyle(
-                            fontSize: 10,
-                            fontWeight: FontWeight.w600,
-                            color: AppColors.primary,
-                          ),
-                        );
-                      },
+                    Text(
+                      '${s.grams!.toStringAsFixed(1)}g',
+                      style: TextStyle(
+                        fontSize: 10,
+                        fontWeight: FontWeight.w600,
+                        color: AppColors.primary,
+                      ),
                     ),
                   ],
                   const SizedBox(height: 1),
