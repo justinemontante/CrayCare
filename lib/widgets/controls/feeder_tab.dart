@@ -49,9 +49,6 @@ class FeederRecommendation {
     }
 
     final totalBiomass = inTank * abw;
-    // 5% biomass rule (Cheng et al., 2025). The ESP32 delivers whole grams,
-    // 1–200 g per feeding. When the daily ration is odd, round AM down so PM
-    // (evening) receives the larger share.
     final dailyRation = (totalBiomass * 0.05)
         .roundToDouble()
         .clamp(2.0, 400.0)
@@ -328,27 +325,34 @@ class FeederTab extends StatelessWidget {
                           final target = feederScheduleMinutes(s) < 720
                               ? rec.amGrams.toInt()
                               : rec.pmGrams.toInt();
-                          return s.grams.round() != target;
+                          return s.grams?.round() != target;
                         })) ...[
                       Material(
                         color: Colors.transparent,
                         child: InkWell(
                           onTap: () async {
-                            for (final s in schedules) {
-                              if (s.id == null) continue;
+                            for (int i = 0; i < schedules.length; i++) {
+                              final s = schedules[i];
                               final target = feederScheduleMinutes(s) < 720
                                   ? rec.amGrams
                                   : rec.pmGrams;
-                              if (s.grams.round() != target.round()) {
-                                await FeederService.instance.updateSchedule(
-                                  s.copyWith(grams: target),
+                              if (s.grams?.round() != target.round()) {
+                                await FeederService.instance.editSchedule(
+                                  i,
+                                  time: s.time,
+                                  ampm: s.ampm,
+                                  enabled: s.enabled,
+                                  grams: target,
+                                  days: s.days,
                                 );
                               }
                             }
                             if (ctx.mounted) {
-                              showSuccessSnackBar(
+                              showBeautifulSnackbar(
                                 ctx,
                                 'Schedules synced to ${rec.amGrams.toInt()}g AM / ${rec.pmGrams.toInt()}g PM',
+                                true,
+                                title: 'Schedules Synced',
                               );
                             }
                           },
