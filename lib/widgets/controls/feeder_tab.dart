@@ -12,7 +12,6 @@ class FeederRecommendation {
   final double abw;
   final double totalBiomassGrams;
   final double dailyRationGrams;
-  final double perFeedingGrams;
   final double amGrams;
   final double pmGrams;
   final bool hasData;
@@ -22,11 +21,12 @@ class FeederRecommendation {
     required this.abw,
     required this.totalBiomassGrams,
     required this.dailyRationGrams,
-    required this.perFeedingGrams,
     required this.amGrams,
     required this.pmGrams,
     required this.hasData,
   });
+
+  double gramsForHour(int hour) => hour < 12 ? amGrams : pmGrams;
 
   static FeederRecommendation compute() {
     final tank = TankService.instance;
@@ -42,7 +42,6 @@ class FeederRecommendation {
         abw: 0.0,
         totalBiomassGrams: 0.0,
         dailyRationGrams: 0.0,
-        perFeedingGrams: 0.0,
         amGrams: 0.0,
         pmGrams: 0.0,
         hasData: false,
@@ -53,17 +52,23 @@ class FeederRecommendation {
     // 5% biomass rule (Cheng et al., 2025). The ESP32 delivers whole grams,
     // 1–200 g per feeding. When the daily ration is odd, round AM down so PM
     // (evening) receives the larger share.
-    final dailyRation = (totalBiomass * 0.05).roundToDouble().clamp(2.0, 400.0);
-    final amGrams = (dailyRation / 2).floorToDouble().clamp(1.0, 200.0);
-    final pmGrams = (dailyRation - amGrams).clamp(1.0, 200.0);
-    final perFeed = pmGrams;
+    final dailyRation = (totalBiomass * 0.05)
+        .roundToDouble()
+        .clamp(2.0, 400.0)
+        .toDouble();
+    final amGrams = (dailyRation / 2)
+        .floorToDouble()
+        .clamp(1.0, 200.0)
+        .toDouble();
+    final pmGrams = (dailyRation - amGrams)
+        .clamp(1.0, 200.0)
+        .toDouble();
 
     return FeederRecommendation(
       inTankCount: inTank,
       abw: abw,
       totalBiomassGrams: totalBiomass,
       dailyRationGrams: dailyRation,
-      perFeedingGrams: perFeed,
       amGrams: amGrams,
       pmGrams: pmGrams,
       hasData: true,
@@ -141,7 +146,9 @@ class FeederTab extends StatelessWidget {
         }
         final progress = rec.hasData
             ? computeFeedingProgress(
-                recommendedGrams: rec.perFeedingGrams,
+                recommendedGrams: rec.pmGrams,
+                morningRecommendedGrams: rec.amGrams,
+                eveningRecommendedGrams: rec.pmGrams,
                 logs: feederLogs,
                 now: _manilaNow(),
                 batchStart: batchStart,
@@ -313,37 +320,101 @@ class FeederTab extends StatelessWidget {
                     color: AppColors.dark,
                   ),
                 ),
-                Material(
-                  color: Colors.transparent,
-                  child: InkWell(
-                    onTap: () => _showScheduleModal(ctx),
-                    borderRadius: BorderRadius.circular(10),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 9,
-                      ),
-                      decoration: BoxDecoration(
-                        color: AppColors.primary.withValues(alpha: 0.1),
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: const Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(Icons.add, size: 10, color: AppColors.primary),
-                          SizedBox(width: 4),
-                          Text(
-                            'Add Schedule',
-                            style: TextStyle(
-                              fontSize: 9,
-                              fontWeight: FontWeight.w700,
-                              color: AppColors.primary,
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (rec.hasData &&
+                        schedules.any((s) {
+                          final target = feederScheduleMinutes(s) < 720
+                              ? rec.amGrams.toInt()
+                              : rec.pmGrams.toInt();
+                          return s.grams.round() != target;
+                        })) ...[
+                      Material(
+                        color: Colors.transparent,
+                        child: InkWell(
+                          onTap: () async {
+                            for (final s in schedules) {
+                              if (s.id == null) continue;
+                              final target = feederScheduleMinutes(s) < 720
+                                  ? rec.amGrams
+                                  : rec.pmGrams;
+                              if (s.grams.round() != target.round()) {
+                                await FeederService.instance.updateSchedule(
+                                  s.copyWith(grams: target),
+                                );
+                              }
+                            }
+                            if (ctx.mounted) {
+                              showSuccessSnackBar(
+                                ctx,
+                                'Schedules synced to ${rec.amGrams.toInt()}g AM / ${rec.pmGrams.toInt()}g PM',
+                              );
+                            }
+                          },
+                          borderRadius: BorderRadius.circular(10),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 9,
+                            ),
+                            decoration: BoxDecoration(
+                              color: AppColors.darkWith(0.06),
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: const Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(Icons.sync_rounded, size: 10, color: AppColors.dark),
+                                SizedBox(width: 4),
+                                Text(
+                                  'Sync Ration',
+                                  style: TextStyle(
+                                    fontSize: 9,
+                                    fontWeight: FontWeight.w700,
+                                    color: AppColors.dark,
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
-                        ],
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                    ],
+                    Material(
+                      color: Colors.transparent,
+                      child: InkWell(
+                        onTap: () => _showScheduleModal(ctx),
+                        borderRadius: BorderRadius.circular(10),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 9,
+                          ),
+                          decoration: BoxDecoration(
+                            color: AppColors.primary.withValues(alpha: 0.1),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(Icons.add, size: 10, color: AppColors.primary),
+                              SizedBox(width: 4),
+                              Text(
+                                'Add Schedule',
+                                style: TextStyle(
+                                  fontSize: 9,
+                                  fontWeight: FontWeight.w700,
+                                  color: AppColors.primary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
                       ),
                     ),
-                  ),
+                  ],
                 ),
               ],
             ),
@@ -518,16 +589,16 @@ class FeederTab extends StatelessWidget {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        '${rec.perFeedingGrams.toInt()} g',
+                        '${rec.amGrams.toInt()} g AM / ${rec.pmGrams.toInt()} g PM',
                         style: const TextStyle(
-                          fontSize: 13,
+                          fontSize: 11,
                           fontWeight: FontWeight.w800,
                           color: AppColors.primary,
                         ),
                       ),
                       const SizedBox(height: 2),
                       Text(
-                        'per feeding',
+                        'recommended per feeding',
                         style: TextStyle(
                           fontSize: 8,
                           color: AppColors.subtitleText,
@@ -572,15 +643,19 @@ class FeederTab extends StatelessWidget {
                   _buildRecommendationSlot(
                     label: 'AM',
                     dispensed: progress.morningDispensedGrams,
-                    recommended: progress.recommendedGrams,
+                    recommended: progress.morningRecommendedGrams ??
+                        progress.recommendedGrams,
                     active: progress.slot == FeedingSlot.morning,
+                    dailyCapReached: progress.isDailyCapReached,
                   ),
                   const SizedBox(width: 14),
                   _buildRecommendationSlot(
                     label: 'PM',
                     dispensed: progress.eveningDispensedGrams,
-                    recommended: progress.recommendedGrams,
+                    recommended: progress.eveningRecommendedGrams ??
+                        progress.recommendedGrams,
                     active: progress.slot == FeedingSlot.evening,
+                    dailyCapReached: progress.isDailyCapReached,
                   ),
                 ],
               ),
@@ -596,9 +671,11 @@ class FeederTab extends StatelessWidget {
     required double dispensed,
     required double recommended,
     required bool active,
+    required bool dailyCapReached,
   }) {
     final remaining = (recommended - dispensed).clamp(0.0, recommended);
     final complete = remaining < 1;
+    final capped = dailyCapReached && !complete;
     final value = recommended <= 0
         ? 0.0
         : (dispensed / recommended).clamp(0.0, 1.0).toDouble();
@@ -629,12 +706,14 @@ class FeederTab extends StatelessWidget {
               ),
               const Spacer(),
               Text(
-                complete ? 'Done' : '${remaining.round()} left',
+                complete ? 'Done' : capped ? 'Capped' : '${remaining.round()} left',
                 style: TextStyle(
                   fontSize: 10,
                   fontWeight: FontWeight.w600,
                   color: complete
                       ? AppColors.success
+                      : capped
+                      ? AppColors.warningDark
                       : AppColors.darkWith(0.45),
                 ),
               ),
@@ -648,7 +727,11 @@ class FeederTab extends StatelessWidget {
               minHeight: 4,
               backgroundColor: AppColors.darkWith(0.08),
               valueColor: AlwaysStoppedAnimation<Color>(
-                complete ? AppColors.success : AppColors.primary,
+                complete
+                    ? AppColors.success
+                    : capped
+                    ? AppColors.warningDark
+                    : AppColors.primary,
               ),
             ),
           ),
@@ -915,9 +998,10 @@ class FeederTab extends StatelessWidget {
                 _buildComputationStepRow(
                   stepNum: '3',
                   title: 'Dose per Feed',
-                  formula: '2 times daily',
-                  computation:
-                      '${rec.dailyRationGrams.toStringAsFixed(1)}g ÷ 2 = ${(rec.dailyRationGrams / 2).toStringAsFixed(1)}g → ${rec.perFeedingGrams.toInt()} g',
+                  formula: 'AM portion + PM remainder',
+                  computation: '${rec.amGrams.toInt()} g AM + '
+                      '${rec.pmGrams.toInt()} g PM = '
+                      '${rec.dailyRationGrams.toInt()} g / day',
                 ),
                 const SizedBox(height: 16),
                 SizedBox(
@@ -2345,8 +2429,8 @@ class FeederTab extends StatelessWidget {
   }) {
     if (!candidate.enabled) return null;
     final rec = FeederRecommendation.compute();
-    if (!rec.hasData || rec.perFeedingGrams <= 0) return null;
-    final dailyCap = rec.perFeedingGrams * 2;
+    if (!rec.hasData || rec.dailyRationGrams <= 0) return null;
+    final dailyCap = rec.dailyRationGrams;
     final candidateDays = candidate.days.padRight(7, '0');
     double maxDayTotal = 0.0;
     for (int d = 0; d < 7; d++) {
@@ -2364,7 +2448,7 @@ class FeederTab extends StatelessWidget {
       if (dayTotal > maxDayTotal) maxDayTotal = dayTotal;
     }
     if (maxDayTotal > dailyCap) {
-      return 'Exceeds daily recommended ${dailyCap.round()} g (${maxDayTotal.round()} g scheduled)';
+      return 'Daily total ${maxDayTotal.round()} g exceeds ${dailyCap.round()} g.';
     }
     return null;
   }
@@ -2388,7 +2472,9 @@ class FeederTab extends StatelessWidget {
     final rec = FeederRecommendation.compute();
     final existingGrams = existing?.grams;
     final initialGramsText = existingGrams == null
-        ? (rec.hasData ? rec.perFeedingGrams.toInt().toString() : '')
+        ? (rec.hasData
+              ? rec.gramsForHour(selectedTime.hour).toInt().toString()
+              : '')
         : (existingGrams.isFinite &&
                   existingGrams >= 1 &&
                   existingGrams <= 200 &&
@@ -2421,6 +2507,24 @@ class FeederTab extends StatelessWidget {
       builder: (sheetCtx) {
         return StatefulBuilder(
           builder: (sheetCtx, setSheetState) {
+            final recommendedDose = rec.hasData
+                ? rec.gramsForHour(selectedTime.hour).toInt()
+                : null;
+
+            void selectScheduleTime(TimeOfDay next) {
+              final previousRecommended = rec.hasData
+                  ? rec.gramsForHour(selectedTime.hour).toInt().toString()
+                  : '';
+              final followsRecommendation =
+                  rec.hasData && gramsCtl.text.trim() == previousRecommended;
+              setSheetState(() {
+                selectedTime = next;
+                if (followsRecommendation) {
+                  gramsCtl.text = rec.gramsForHour(next.hour).toInt().toString();
+                }
+              });
+            }
+
             String? gramsError;
             if (gramsCtl.text.trim().isNotEmpty) {
               final v = double.tryParse(gramsCtl.text.trim());
@@ -2489,7 +2593,7 @@ class FeederTab extends StatelessWidget {
                           initialTime: selectedTime,
                         );
                         if (picked != null) {
-                          setSheetState(() => selectedTime = picked);
+                          selectScheduleTime(picked);
                         }
                       },
                       child: Container(
@@ -2536,9 +2640,8 @@ class FeederTab extends StatelessWidget {
                         ),
                         const SizedBox(width: 8),
                         GestureDetector(
-                          onTap: () => setSheetState(
-                            () => selectedTime =
-                                const TimeOfDay(hour: 6, minute: 0),
+                          onTap: () => selectScheduleTime(
+                            const TimeOfDay(hour: 6, minute: 0),
                           ),
                           child: Container(
                             padding: const EdgeInsets.symmetric(
@@ -2584,9 +2687,8 @@ class FeederTab extends StatelessWidget {
                         ),
                         const SizedBox(width: 6),
                         GestureDetector(
-                          onTap: () => setSheetState(
-                            () => selectedTime =
-                                const TimeOfDay(hour: 18, minute: 0),
+                          onTap: () => selectScheduleTime(
+                            const TimeOfDay(hour: 18, minute: 0),
                           ),
                           child: Container(
                             padding: const EdgeInsets.symmetric(
@@ -2637,7 +2739,7 @@ class FeederTab extends StatelessWidget {
                       GestureDetector(
                         onTap: () {
                           setSheetState(() {
-                            gramsCtl.text = '${rec.perFeedingGrams.toInt()}';
+                            gramsCtl.text = '$recommendedDose';
                           });
                         },
                         child: Container(
@@ -2662,7 +2764,7 @@ class FeederTab extends StatelessWidget {
                               ),
                               const SizedBox(width: 6),
                               Text(
-                                'Use 5% Body Weight: ${rec.perFeedingGrams.toInt()}g',
+                                'Use 5% Body Weight: ${recommendedDose}g',
                                 style: const TextStyle(
                                   fontSize: 10,
                                   fontWeight: FontWeight.w700,
@@ -2698,6 +2800,12 @@ class FeederTab extends StatelessWidget {
                         helperText: 'Required · 1 swing per gram',
                         suffixText: 'g',
                         errorText: gramsError,
+                        errorMaxLines: 2,
+                        errorStyle: const TextStyle(
+                          fontSize: 11,
+                          height: 1.15,
+                          color: AppColors.critical,
+                        ),
                         enabledBorder: OutlineInputBorder(
                           borderRadius: BorderRadius.circular(12),
                           borderSide: BorderSide(
