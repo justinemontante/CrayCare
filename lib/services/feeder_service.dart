@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
+import '../utils/feeding_progress.dart';
 import '../models/control_types.dart';
 import 'connectivity_service.dart';
 import 'sensor_service.dart';
@@ -802,10 +803,24 @@ class FeederService extends ChangeNotifier {
     final doseError = validateFeederGrams(grams);
     if (doseError != null) throw ArgumentError(doseError);
     _throwIfScheduleConflicts(requested);
+    final progress = computeFeedingProgress(
+      recommendedGrams: grams,
+      logs: _logs,
+      now: manilaWallClock(),
+    );
+    final slotDispensed = feederScheduleMinutes(requested) < 720
+        ? progress.morningDispensedGrams
+        : progress.eveningDispensedGrams;
+    final remainingToday = (grams - slotDispensed).clamp(0.0, grams).floorToDouble();
+    final effectiveGrams =
+        (slotDispensed > 0 && remainingToday >= 1 && remainingToday < grams)
+            ? remainingToday
+            : grams;
     await _mutateSchedule({
       'operation': 'add',
       'scheduled_time': feederScheduleTime24(requested),
-      'grams': grams,
+      'grams': effectiveGrams,
+      'base_grams': grams,
       'days': days,
       'enabled': true,
     }, requested: requested);
@@ -927,12 +942,26 @@ class FeederService extends ChangeNotifier {
     _throwIfScheduleConflicts(requested, excludingIndex: index);
     final doseError = validateFeederGrams(grams);
     if (doseError != null) throw ArgumentError(doseError);
+    final progress = computeFeedingProgress(
+      recommendedGrams: grams,
+      logs: _logs,
+      now: manilaWallClock(),
+    );
+    final slotDispensed = feederScheduleMinutes(requested) < 720
+        ? progress.morningDispensedGrams
+        : progress.eveningDispensedGrams;
+    final remainingToday = (grams - slotDispensed).clamp(0.0, grams).floorToDouble();
+    final effectiveGrams =
+        (slotDispensed > 0 && remainingToday >= 1 && remainingToday < grams)
+            ? remainingToday
+            : grams;
     await _mutateSchedule({
       'operation': 'edit',
       'scheduleId': _scheduleKeys[index],
       'scheduled_time': feederScheduleTime24(requested),
       'enabled': requested.enabled,
-      'grams': grams,
+      'grams': effectiveGrams,
+      'base_grams': grams,
       'days': days,
     }, requested: requested);
     notifyListeners();
